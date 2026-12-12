@@ -45,6 +45,9 @@ import numpy as np
 
 DEFAULT_PERFORMER_MODEL = "mlx-community/Qwen2.5-1.5B-Instruct-4bit"
 DEFAULT_OBSERVER_MODEL = "mlx-community/Qwen2.5-1.5B-4bit"
+DEFAULT_CLASSIFIER_MODEL = "fakespot-ai/roberta-base-ai-text-detection-v1"
+DEFAULT_CLASSIFIER_THRESHOLD = 0.50
+DEFAULT_MAX_PREFIX_TOKENS = 512
 
 MODEL_PRESETS: Dict[str, Tuple[str, str]] = {
     "fast": (DEFAULT_PERFORMER_MODEL, DEFAULT_OBSERVER_MODEL),
@@ -55,18 +58,19 @@ MODEL_PRESETS: Dict[str, Tuple[str, str]] = {
 }
 
 # Empirically calibrated defaults for Qwen2.5-1.5B Base + Instruct (4-bit)
-# on full-context multi-paragraph academic papers (pre-2022 human papers:
-# PPL ~12.4-15.1, P1 min ~11.47, Top-10% ~76.2-80.1%, Binoculars ~0.98-1.04
-# vs. online AI papers: PPL ~4.3-11.3, Top-10% ~81.4-93.2%).
+# calibrated on a 50% train split (N=28) of an N=56 multi-cohort corpus
+# (pre-2022 published papers, pre-2022 ESL student essays, 6 AI model families,
+# and gibberish traps) and validated on the held-out 50% test split (N=28).
 DEFAULT_THRESHOLDS = {
-    "min_binoculars": 0.86,            # Below this => REJECT_AI (same-family / greedy AI)
+    "min_binoculars": 0.82,            # Below this => REJECT_AI (same-family / greedy AI)
     "min_ppl_hard": 10.0,              # Below this => REJECT_AI (smooth AI predictability)
-    "min_ppl_compound": 11.4,          # Combined with high top10 or flat sentence_ppl_std => REJECT_AI
-    "max_top10_compound": 81.0,        # Above this when ppl < min_ppl_compound => REJECT_AI
-    "hard_max_top10_pct": 84.0,        # Above this alone => REJECT_AI
-    "min_sentence_ppl_std": 4.0,       # Flat sentence-level PPL burstiness when ppl < min_ppl_compound
+    "min_ppl_compound": 10.5,          # Combined with high top10 or flat sentence_ppl_std => REJECT_AI
+    "max_top10_compound": 82.0,        # Above this when ppl < min_ppl_compound => REJECT_AI
+    "hard_max_top10_pct": 86.0,        # Above this alone => REJECT_AI
+    "min_sentence_ppl_std": 3.5,       # Flat sentence-level PPL burstiness when ppl < min_ppl_compound
     "max_rank1000plus_pct": 9.0,       # Above this => REJECT_GIBBERISH (blocks thesaurus salad / broken English)
     "max_ppl_gibberish": 150.0,        # Above this => REJECT_GIBBERISH
+    "sweet_spot_ppl_max": 28.0,        # Informational upper bound for natural academic prose (prevents over-cooking)
     "min_words_for_verdict": 15,       # Shorter snippets/headings get SKIP instead of false REJECT
 }
 
@@ -359,11 +363,20 @@ def _extract_uncommon_verbs(text: str) -> set[str]:
     sents = split_sentences(text)
     for s in sents:
         tokens = re.findall(r"[A-Za-z]+(?:-[A-Za-z]+)?", s.text)
+        n_toks = len(tokens)
         for idx, tok in enumerate(tokens):
             low = tok.lower()
             prev_low = tokens[idx - 1].lower() if idx > 0 else ""
-            # Skip likely noun/modifier slots immediately following determiners or prepositions
+            prev2_low = tokens[idx - 2].lower() if idx > 1 else ""
+            next_low = tokens[idx + 1].lower() if idx + 1 < n_toks else ""
+            # Skip likely noun/modifier slots following determiners or prepositions
+            # (including determiner + single adjective + noun, e.g., "an extra pair of eyes")
             if prev_low in _PRE_NOUN_MARKERS:
+                continue
+            if prev2_low in {"the", "a", "an", "this", "that", "these", "those", "my", "your", "his", "her", "its", "our", "their"}:
+                if not low.endswith(("ed", "ing")) and next_low in {"of", "in", "on", "to", "for", "with", "that", "which", ""}:
+                    continue
+            if low in {"pair", "pairs", "anchor", "anchors", "frame", "frames", "ground", "grounds", "stage", "stages", "bridge", "bridges", "mirror", "mirrors", "echo", "echoes", "channel", "channels", "couple", "span"} and next_low == "of":
                 continue
             # Skip mid-sentence capitalized proper nouns
             if idx > 0 and tok[0].isupper():
@@ -584,14 +597,57 @@ class MLXDetectorEngine:
         offsets = [(int(a), int(b)) for a, b in enc["offset_mapping"]]
         return ids, offsets
 
-    def _score_tokens(self, token_ids: List[int]) -> Dict[str, np.ndarray]:
+    def trim_prefix_to_max_tokens(
+        self,
+        prefix_text: str,
+        max_prefix_tokens: int = DEFAULT_MAX_PREFIX_TOKENS,
+    ) -> Tuple[str, int, bool]:
+        """Trim preceding left context from the left to at most `max_prefix_tokens` tokens.
+
+        Trims cleanly on a paragraph or sentence boundary when possible so `compare`
+        remains O(1) even on 5,000+ word documents while matching full-doc chunk overlap.
+        Returns (trimmed_prefix, token_count, was_trimmed).
+        """
+        if not prefix_text or not prefix_text.strip() or max_prefix_tokens <= 0:
+            return "", 0, bool(prefix_text and prefix_text.strip())
+
+        ids, offsets = self._tokenize_with_offsets(prefix_text)
+        if len(ids) <= max_prefix_tokens:
+            return prefix_text, len(ids), False
+
+        # Keep the last `max_prefix_tokens` tokens by locating the char start offset
+        cut_tok_idx = len(ids) - max_prefix_tokens
+        cut_char = offsets[cut_tok_idx][0]
+
+        # Try snapping forward to the next paragraph boundary or sentence boundary within 25% window
+        max_snap = cut_char + max(0, (len(prefix_text) - cut_char) // 4)
+        para_break = prefix_text.find("\n\n", cut_char, max_snap)
+        if para_break != -1:
+            cut_char = para_break + 2
+        else:
+            m_sent = re.search(r"[.!?]\s+", prefix_text[cut_char:max_snap])
+            if m_sent:
+                cut_char = cut_char + m_sent.end()
+
+        trimmed = prefix_text[cut_char:]
+        if not trimmed.strip():
+            trimmed = prefix_text[offsets[cut_tok_idx][0]:]
+        trimmed_ids, _ = self._tokenize_with_offsets(trimmed)
+        return trimmed, len(trimmed_ids), True
+
+    def _score_tokens(
+        self,
+        token_ids: List[int],
+        score_from_token_idx: int = 0,
+    ) -> Dict[str, np.ndarray]:
         """
         Compute per-token arrays aligned to token_ids[1:] (length N - 1):
           - nll_perf: float32 array of -log P_instruct(x_t | x_<t)
           - nll_obs:  float32 array of -log P_base(x_t | x_<t) (or NaN if single_model)
           - xppl:     float32 array of -sum_v P_base(v) log P_instruct(v) (or NaN if single_model)
           - ranks:    int32 array of 0-indexed rank of x_t under instruct logits
-        Uses overlapping chunks for long documents and mini-blocks over vocab for low RAM.
+        Positions `< score_from_token_idx` (prefix-only context) condition the forward pass
+        but skip vocabulary softmax/rank/cross-entropy math for speed and low memory.
         """
         mx = self.mx
         n = len(token_ids)
@@ -604,15 +660,16 @@ class MLXDetectorEngine:
             }
 
         m = n - 1  # number of scored target positions (indices 1..n-1)
-        nll_perf = np.empty(m, dtype=np.float32)
+        min_target_pos = max(0, min(m, int(score_from_token_idx)))
+        nll_perf = np.full(m, np.nan, dtype=np.float32)
         nll_obs = np.full(m, np.nan, dtype=np.float32)
         xppl = np.full(m, np.nan, dtype=np.float32)
-        ranks = np.empty(m, dtype=np.int32)
+        ranks = np.full(m, -1, dtype=np.int32)
 
         # Build overlapping chunks covering token_ids[0..n]
         chunks: List[Tuple[int, int, int]] = []  # (chunk_start, chunk_end, score_from_rel)
         if n <= self.max_chunk_tokens:
-            chunks.append((0, n, 0))
+            chunks.append((0, n, min_target_pos))
         else:
             start = 0
             covered_targets = 0
@@ -620,9 +677,12 @@ class MLXDetectorEngine:
                 end = min(start + self.max_chunk_tokens, n)
                 # target index `t` in global `0..m-1` corresponds to predicting token_ids[t+1]
                 # from position `t` in global coordinates, which is `t - start` in chunk logits.
-                score_from_rel = covered_targets - start
-                chunks.append((start, end, score_from_rel))
-                covered_targets = end - 1
+                chunk_target_end = end - 1
+                if chunk_target_end > min_target_pos:
+                    eff_global_start = max(covered_targets, min_target_pos)
+                    score_from_rel = eff_global_start - start
+                    chunks.append((start, end, score_from_rel))
+                covered_targets = chunk_target_end
                 if end == n:
                     break
                 start = max(0, end - (self.max_chunk_tokens - self.chunk_stride))
@@ -630,6 +690,9 @@ class MLXDetectorEngine:
         blk = self.vocab_block_tokens
         for c_start, c_end, score_from_rel in chunks:
             chunk_ids = token_ids[c_start:c_end]
+            L_pred = len(chunk_ids) - 1
+            if score_from_rel >= L_pred:
+                continue
             x = mx.array([chunk_ids], dtype=mx.int32)
             # Logits shape: (1, L, V), predict next token at positions 0..L-2
             lp_full = self.perf_model(x)[0, :-1, :]  # (L-1, V)
@@ -639,7 +702,6 @@ class MLXDetectorEngine:
                 lo_full = None
 
             targets_chunk = mx.array(chunk_ids[1:], dtype=mx.int32)
-            L_pred = len(chunk_ids) - 1
 
             for b_start in range(score_from_rel, L_pred, blk):
                 b_end = min(b_start + blk, L_pred)
@@ -959,6 +1021,7 @@ class MLXDetectorEngine:
             cal_comp = min(DEFAULT_THRESHOLDS["min_ppl_compound"], sample_ppl * 0.90)
             thresholds["min_ppl_hard"] = round(max(7.5, min(14.0, cal_hard)), 2)
             thresholds["min_ppl_compound"] = round(max(9.0, min(16.0, cal_comp)), 2)
+            thresholds["sweet_spot_ppl_max"] = round(max(24.0, min(45.0, sample_ppl * 1.65)), 2)
 
         if sample_top10 is not None:
             cal_comp_t10 = max(DEFAULT_THRESHOLDS["max_top10_compound"], sample_top10 + 2.5)
@@ -1011,7 +1074,16 @@ class MLXDetectorEngine:
         combined_text = prefix_text + text if prefix_len > 0 else text
 
         token_ids, offsets = self._tokenize_with_offsets(combined_text)
-        arrays = self._score_tokens(token_ids)
+        score_from_tok = 0
+        if prefix_len > 0 and len(offsets) > 1:
+            # First target position k (corresponding to token_ids[k + 1]) whose offset overlaps [prefix_len, ...)
+            for k in range(len(offsets) - 1):
+                if offsets[k + 1][1] > prefix_len:
+                    score_from_tok = k
+                    break
+            else:
+                score_from_tok = len(offsets) - 1
+        arrays = self._score_tokens(token_ids, score_from_token_idx=score_from_tok)
 
         raw_paragraphs = split_paragraphs(text)
         paragraphs = [
@@ -1043,6 +1115,7 @@ class MLXDetectorEngine:
                         "verdict": "SKIP",
                         "reasons": ["Non-prose markdown heading/delimiter"],
                         "ai_risk_score": 0.0,
+                        "sweet_spot_warning": False,
                         "lexical_tells": [],
                         "echo_overlap_with_prev": 0.0,
                         "word_count": count_words(p.text),
@@ -1077,6 +1150,10 @@ class MLXDetectorEngine:
                 sentences_in_span=p_sents,
             )
             verdict, reasons, ai_risk = self.classify_metrics(metrics, active_thresholds)
+            sweet_spot_max = float(active_thresholds.get("sweet_spot_ppl_max", DEFAULT_THRESHOLDS["sweet_spot_ppl_max"]))
+            sweet_spot_warning = bool(
+                verdict == "PASS" and metrics["ppl"] is not None and metrics["ppl"] > sweet_spot_max
+            )
             lexical_tells = detect_lexical_tells(p.text, prev_prose_text)
             echo_overlap = compute_echo_overlap(p.text, prev_prose_text)
             prev_prose_text = p.text
@@ -1088,6 +1165,7 @@ class MLXDetectorEngine:
                     "verdict": verdict,
                     "reasons": reasons,
                     "ai_risk_score": ai_risk,
+                    "sweet_spot_warning": sweet_spot_warning,
                     "lexical_tells": lexical_tells,
                     "echo_overlap_with_prev": echo_overlap,
                     **metrics,
@@ -1143,6 +1221,10 @@ class MLXDetectorEngine:
             sentences_in_span=[item[1] for item in all_prose_sentences],
         )
         doc_verdict, doc_reasons, doc_risk = self.classify_metrics(doc_metrics, active_thresholds)
+        sweet_spot_max = float(active_thresholds.get("sweet_spot_ppl_max", DEFAULT_THRESHOLDS["sweet_spot_ppl_max"]))
+        doc_sweet_spot_warning = bool(
+            doc_verdict == "PASS" and doc_metrics["ppl"] is not None and doc_metrics["ppl"] > sweet_spot_max
+        )
 
         # Overall verdict (strict hard gate: ANY flagged paragraph fails the document)
         flagged_gibberish = [p["paragraph_id"] for p in para_results if p["verdict"] == "REJECT_GIBBERISH"]
@@ -1191,10 +1273,161 @@ class MLXDetectorEngine:
                 "verdict": doc_verdict,
                 "reasons": doc_reasons,
                 "ai_risk_score": doc_risk,
+                "sweet_spot_warning": doc_sweet_spot_warning,
                 **doc_metrics,
             },
             "paragraphs": para_results,
             "sliding_windows": window_results,
+        }
+
+
+class RoBERTaClassifierEngine:
+    """Heterogeneous RoBERTa/DeBERTa sequence-classification AI detector (independent of MLX Qwen)."""
+
+    def __init__(
+        self,
+        model_id: str = DEFAULT_CLASSIFIER_MODEL,
+        threshold: float = DEFAULT_CLASSIFIER_THRESHOLD,
+        max_length: int = 510,
+        chunk_stride: int = 256,
+    ) -> None:
+        self.model_id = model_id
+        self.threshold = float(threshold)
+        self.max_length = max_length
+        self.chunk_stride = chunk_stride
+
+        t0 = time.perf_counter()
+        try:
+            import torch
+            from transformers import AutoModelForSequenceClassification, AutoTokenizer
+        except ImportError as exc:
+            raise RuntimeError(
+                "Cross-check classifier requires `torch` and `transformers`. "
+                "Install with: uv pip install torch (or pip install torch)."
+            ) from exc
+
+        self.torch = torch
+        if torch.backends.mps.is_available():
+            self.device = "mps"
+        elif torch.cuda.is_available():
+            self.device = "cuda"
+        else:
+            self.device = "cpu"
+
+        with contextlib.redirect_stdout(sys.stderr):
+            from transformers.utils import logging as hf_logging
+            hf_logging.set_verbosity_error()
+            self.tokenizer = AutoTokenizer.from_pretrained(self.model_id)
+            self.model = AutoModelForSequenceClassification.from_pretrained(self.model_id)
+            self.model.to(self.device).eval()
+
+        # Infer AI class index from id2label (fallback to index 1 for binary Human/AI models)
+        id2label = getattr(self.model.config, "id2label", None) or {}
+        ai_idx = 1
+        for k, v in id2label.items():
+            label_low = str(v).lower()
+            if any(tok in label_low for tok in ("ai", "fake", "gpt", "chatgpt", "machine", "generated", "llm")):
+                ai_idx = int(k)
+                break
+        self.ai_label_idx = ai_idx
+        self.load_seconds = round(time.perf_counter() - t0, 3)
+
+    def score_text_ai_prob(self, text: str) -> float:
+        """Return P(AI) in [0, 1], chunking cleanly if text exceeds max_length tokens."""
+        stripped = text.strip()
+        if not stripped:
+            return 0.0
+        torch = self.torch
+        # Tokenize without truncation first to see whether chunking is needed
+        enc_ids = self.tokenizer.encode(stripped, add_special_tokens=False)
+        body_limit = max(64, self.max_length - 2)
+        if len(enc_ids) <= body_limit:
+            chunks = [enc_ids]
+        else:
+            step = max(32, min(self.chunk_stride, body_limit))
+            chunks = []
+            pos = 0
+            while pos < len(enc_ids):
+                chunks.append(enc_ids[pos : pos + body_limit])
+                if pos + body_limit >= len(enc_ids):
+                    break
+                pos += step
+
+        probs: List[float] = []
+        bos = self.tokenizer.cls_token_id if self.tokenizer.cls_token_id is not None else self.tokenizer.bos_token_id
+        eos = self.tokenizer.sep_token_id if self.tokenizer.sep_token_id is not None else self.tokenizer.eos_token_id
+        with torch.no_grad():
+            for chunk in chunks:
+                seq = ([bos] if bos is not None else []) + chunk + ([eos] if eos is not None else [])
+                inp = torch.tensor([seq], dtype=torch.long, device=self.device)
+                attn = torch.ones_like(inp)
+                logits = self.model(input_ids=inp, attention_mask=attn).logits
+                if logits.shape[-1] == 1:
+                    p_ai = float(torch.sigmoid(logits[0, 0]).cpu().item())
+                else:
+                    p_ai = float(torch.softmax(logits, dim=-1)[0, self.ai_label_idx].cpu().item())
+                probs.append(p_ai)
+        return round(float(np.mean(probs)), 4)
+
+    def evaluate_document(
+        self,
+        text: str,
+        mlx_overall_verdict: str,
+        min_words: int = 15,
+    ) -> Dict[str, Any]:
+        """Run document + per-paragraph RoBERTa classification and compare against MLX verdict."""
+        t0 = time.perf_counter()
+        paras = split_paragraphs(text)
+        para_out: List[Dict[str, Any]] = []
+        flagged_paras: List[int] = []
+
+        for p in paras:
+            wc = count_words(p.text)
+            if not p.is_prose or wc < min_words:
+                para_out.append(
+                    {
+                        "paragraph_id": p.index,
+                        "ai_prob": None,
+                        "verdict": "SKIP",
+                    }
+                )
+                continue
+            p_ai = self.score_text_ai_prob(p.text)
+            v = "REJECT_AI" if p_ai >= self.threshold else "PASS"
+            if v == "REJECT_AI":
+                flagged_paras.append(p.index)
+            para_out.append(
+                {
+                    "paragraph_id": p.index,
+                    "ai_prob": p_ai,
+                    "verdict": v,
+                }
+            )
+
+        doc_prob = self.score_text_ai_prob(text)
+        doc_verdict = "REJECT_AI" if (doc_prob >= self.threshold or bool(flagged_paras)) else "PASS"
+        mlx_pass = mlx_overall_verdict == "PASS"
+        cls_pass = doc_verdict == "PASS"
+        if mlx_pass and cls_pass:
+            agreement = "both_pass"
+        elif mlx_pass and not cls_pass:
+            agreement = "mlx_only_pass"
+        elif not mlx_pass and cls_pass:
+            agreement = "classifier_only_pass"
+        else:
+            agreement = "both_reject"
+
+        return {
+            "classifier_model": self.model_id,
+            "device": self.device,
+            "threshold": self.threshold,
+            "load_seconds": self.load_seconds,
+            "scoring_seconds": round(time.perf_counter() - t0, 3),
+            "document_ai_prob": doc_prob,
+            "classifier_verdict": doc_verdict,
+            "flagged_paragraphs": flagged_paras,
+            "paragraphs": para_out,
+            "agreement": agreement,
         }
 
 
@@ -1207,23 +1440,38 @@ def read_input_text(path_str: str) -> str:
     return p.read_text(encoding="utf-8")
 
 
-def _rank_key(entry: Dict[str, Any]) -> Tuple[int, int, int, float, float]:
+def _rank_key(
+    entry: Dict[str, Any],
+    thresholds: Optional[Dict[str, float]] = None,
+) -> Tuple[int, int, int, float, float, float]:
     """
     Sorting key for candidate selection (lower tuple = better candidate):
       1) Non-gibberish first (0) vs REJECT_GIBBERISH (1)
       2) PASS (0) vs REJECT_AI / SKIP (1)
       3) Cooled (0) vs non-cooling (1) so a cooling candidate is never shadowed
-      4) Lower ai_risk_score (continuous risk combining Binoculars + GLTR + PPL + burstiness)
-      5) Higher binoculars_score (so negated)
+      4) Sweet-spot over-cooking penalty (ONLY among PASS candidates):
+         Once a candidate clears the AI gate (`PASS`), prefer natural human PPL
+         (<= `sweet_spot_ppl_max`, default 28.0) over over-cooked PPL 40+ prose.
+         Non-PASS candidates get 0.0 here so they rank strictly by lowest risk.
+      5) Lower ai_risk_score (continuous risk combining Binoculars + GLTR + PPL + burstiness)
+      6) Higher binoculars_score (so negated)
     """
     v = entry["overall_verdict"]
     is_gib = 1 if v == "REJECT_GIBBERISH" else 0
     not_pass = 0 if v == "PASS" else 1
     not_cooled = 0 if entry.get("cooled") else 1
     risk = float(entry["document"]["ai_risk_score"])
+    ppl = entry["document"].get("ppl")
+    sweet_max = float(
+        (thresholds or DEFAULT_THRESHOLDS).get("sweet_spot_ppl_max", DEFAULT_THRESHOLDS["sweet_spot_ppl_max"])
+    )
+    if not_pass == 0 and ppl is not None and ppl > sweet_max:
+        overcook_penalty = round((float(ppl) - sweet_max) / 10.0, 3)
+    else:
+        overcook_penalty = 0.0
     bino = entry["document"]["binoculars_score"]
-    neg_bino = -float(bino) if bino is not None else -float(entry["document"]["ppl"] or 0.0)
-    return (is_gib, not_pass, not_cooled, risk, neg_bino)
+    neg_bino = -float(bino) if bino is not None else -float(ppl or 0.0)
+    return (is_gib, not_pass, not_cooled, overcook_penalty, risk, neg_bino)
 
 
 def format_score_human(report: Dict[str, Any], label: str) -> str:
@@ -1249,6 +1497,14 @@ def format_score_human(report: Dict[str, Any], label: str) -> str:
         )
     if report.get("stylometric_distance"):
         lines.append(f"Stylometric distance ({report['stylometric_distance']['summary']})")
+    if report.get("cross_check"):
+        cc = report["cross_check"]
+        lines.append(
+            f"Cross-Check [{cc['classifier_model']} on {cc['device']}]: {cc['classifier_verdict']} "
+            f"(doc_ai_prob={cc['document_ai_prob']:.4f}, thresh={cc['threshold']}, "
+            f"flagged_paras={cc['flagged_paragraphs']}, agreement={cc['agreement']}, "
+            f"load={cc['load_seconds']}s score={cc['scoring_seconds']}s)"
+        )
     lines.append(
         f"OVERALL VERDICT: {report['overall_verdict']} "
         f"(hot_paragraphs={report['hot_paragraphs']}, worst_bino={report['worst_binoculars_score']}, "
@@ -1285,6 +1541,11 @@ def format_score_human(report: Dict[str, Any], label: str) -> str:
             tr = p["longest_top10_runs"][0]
             lines.append(
                 f"       longest Top-10 run ({tr['token_length']} toks): \"{tr['text'][:100]}\""
+            )
+        if p.get("sweet_spot_warning"):
+            lines.append(
+                f"       sweet_spot_warning: ppl={p['ppl']} exceeds human sweet-spot ceiling "
+                f"({report['thresholds'].get('sweet_spot_ppl_max', DEFAULT_THRESHOLDS['sweet_spot_ppl_max'])}); avoid over-cooking prose"
             )
         if p.get("lexical_tells"):
             lines.append(f"       lexical_tells: {', '.join(p['lexical_tells'])}")
@@ -1444,6 +1705,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=2,
         help="Sliding window stride in sentences (default: 2).",
     )
+    p_score.add_argument(
+        "--cross-check",
+        action="store_true",
+        help=(
+            f"Also run an independent RoBERTa/DeBERTa AI classifier ({DEFAULT_CLASSIFIER_MODEL}) "
+            "to verify cross-family agreement."
+        ),
+    )
+    p_score.add_argument(
+        "--classifier-model",
+        type=str,
+        default=DEFAULT_CLASSIFIER_MODEL,
+        help=f"HuggingFace sequence-classification model for --cross-check (default: {DEFAULT_CLASSIFIER_MODEL}).",
+    )
+    p_score.add_argument(
+        "--classifier-threshold",
+        type=float,
+        default=DEFAULT_CLASSIFIER_THRESHOLD,
+        help=f"AI probability threshold for --cross-check classifier (default: {DEFAULT_CLASSIFIER_THRESHOLD}).",
+    )
     add_common_flags(p_score)
 
     p_cmp = sub.add_parser("compare", help="Compare and rank candidate rewrites against an original in one model load.")
@@ -1476,6 +1757,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Optional path to preceding context file (conditioned on, excluded from target paragraph metrics).",
+    )
+    p_cmp.add_argument(
+        "--max-prefix-tokens",
+        type=int,
+        default=DEFAULT_MAX_PREFIX_TOKENS,
+        help=(
+            f"Maximum preceding context tokens conditioned on in `compare` (default: {DEFAULT_MAX_PREFIX_TOKENS}, "
+            "matching full-doc chunk overlap for O(1) runtime on long theses)."
+        ),
     )
     add_common_flags(p_cmp)
 
@@ -1538,6 +1828,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
         else:
             report["stylometric_distance"] = None
+
+        if args.cross_check:
+            cls_engine = RoBERTaClassifierEngine(
+                model_id=args.classifier_model,
+                threshold=args.classifier_threshold,
+            )
+            report["cross_check"] = cls_engine.evaluate_document(
+                text=text,
+                mlx_overall_verdict=report["overall_verdict"],
+                min_words=int(thresholds["min_words_for_verdict"]),
+            )
+        else:
+            report["cross_check"] = None
+
         if args.json:
             print(json.dumps(report, indent=2, ensure_ascii=False))
         else:
@@ -1599,6 +1903,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             orig_text = read_input_text(args.orig).strip()
         else:
             orig_text = read_input_text(args.orig)
+
+        if prefix_text:
+            prefix_text, prefix_toks, was_trimmed = engine.trim_prefix_to_max_tokens(
+                prefix_text, max_prefix_tokens=args.max_prefix_tokens
+            )
+            context_info["prefix_chars"] = len(prefix_text)
+            context_info["prefix_tokens"] = prefix_toks
+            context_info["trimmed"] = was_trimmed
+        else:
+            context_info["prefix_tokens"] = 0
+            context_info["trimmed"] = False
 
         orig_rep = engine.analyze_text(
             orig_text,
@@ -1693,7 +2008,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 }
             )
 
-        ranking = sorted(candidates_out, key=_rank_key)
+        ranking = sorted(candidates_out, key=lambda e: _rank_key(e, thresholds=thresholds))
         best = ranking[0] if ranking else None
         has_cooled_winner = (
             best is not None

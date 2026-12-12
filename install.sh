@@ -31,15 +31,33 @@ if [[ "$REINSTALL_VENV" -eq 1 && -d "$VENV_DIR" ]]; then
   rm -rf "$VENV_DIR"
 fi
 
+USE_UV=0
+if command -v uv >/dev/null 2>&1; then
+  USE_UV=1
+fi
+
 if [[ ! -x "$VENV_DIR/bin/python" ]]; then
-  PYTHON_BIN="$(command -v python3)"
-  echo "Creating isolated virtualenv at $VENV_DIR using $PYTHON_BIN..."
-  "$PYTHON_BIN" -m venv "$VENV_DIR"
+  if [[ "$USE_UV" -eq 1 ]]; then
+    echo "Creating isolated virtualenv at $VENV_DIR using uv..."
+    uv venv "$VENV_DIR" --python 3.12 >/dev/null 2>&1 || uv venv "$VENV_DIR" >/dev/null
+  else
+    PYTHON_BIN="$(command -v python3)"
+    echo "Creating isolated virtualenv at $VENV_DIR using $PYTHON_BIN..."
+    "$PYTHON_BIN" -m venv "$VENV_DIR"
+  fi
 fi
 
 echo "Installing dependencies from requirements.txt..."
-"$VENV_DIR/bin/pip" install --upgrade pip >/dev/null
-"$VENV_DIR/bin/pip" install -r "$REPO_DIR/requirements.txt"
+if [[ "$USE_UV" -eq 1 ]]; then
+  uv pip install --python "$VENV_DIR/bin/python" -r "$REPO_DIR/requirements.txt"
+elif [[ -x "$VENV_DIR/bin/pip" ]]; then
+  "$VENV_DIR/bin/pip" install --upgrade pip >/dev/null
+  "$VENV_DIR/bin/pip" install -r "$REPO_DIR/requirements.txt"
+else
+  "$VENV_DIR/bin/python" -m ensurepip --upgrade >/dev/null
+  "$VENV_DIR/bin/python" -m pip install --upgrade pip >/dev/null
+  "$VENV_DIR/bin/python" -m pip install -r "$REPO_DIR/requirements.txt"
+fi
 
 echo "Verifying ai_detector.py..."
 "$VENV_DIR/bin/python" "$SKILL_DST/scripts/ai_detector.py" --help >/dev/null
@@ -47,4 +65,5 @@ echo "Verifying ai_detector.py..."
 echo ""
 echo "Installed gan-humanizer to: $SKILL_DST"
 echo "Detector CLI: \"$VENV_DIR/bin/python\" \"$SKILL_DST/scripts/ai_detector.py\" score --file <path> --json"
-echo "Note: First run downloads the MLX Qwen2.5-1.5B 4-bit model pair (~1.76 GB) to HuggingFace cache."
+echo "Cross-check:  \"$VENV_DIR/bin/python\" \"$SKILL_DST/scripts/ai_detector.py\" score --file <path> --cross-check --json"
+echo "Note: First run downloads the MLX Qwen2.5-1.5B 4-bit pair (~1.76 GB) and RoBERTa classifier (~499 MB on --cross-check)."

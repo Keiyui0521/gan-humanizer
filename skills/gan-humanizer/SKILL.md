@@ -40,10 +40,12 @@ DETECTOR_SCRIPT="$HOME/.agents/skills/gan-humanizer/scripts/ai_detector.py"
 
 - Every round MUST run `"$DETECTOR_PY" "$DETECTOR_SCRIPT" score --file <path> --json` on the current full document (keeping `--preset` and `--sample` consistent across `score` and `compare`).
 - As long as `needs_rewrite` is `true` — i.e., **any** paragraph is `REJECT_AI` or `REJECT_GIBBERISH` (non-prose headings / `< 15`-word blocks are `SKIP`) — the document fails the gate and the loop continues until a stop condition fires.
-- Calibrated default gates (auto-calibrated when `--sample <sample_path>` is passed to `score` and `compare`):
+- Calibrated v0.2 default gates (calibrated on a 50% train split of an N=56 multi-cohort corpus including pre-2022 published papers, pre-2022 ESL student essays, and 6 AI model families; auto-calibrated when `--sample <sample_path>` is passed to `score` and `compare`):
   - **`REJECT_GIBBERISH`**: `rank1000plus_pct > 9.0%` OR `ppl > 150.0` (anti-gibberish ceiling; automatically disqualified in `compare`).
-  - **`REJECT_AI`**: `binoculars_score < 0.86` OR `ppl < 10.0` OR `top10_pct > 84.0%` OR (`ppl < 11.4` AND (`top10_pct > 81.0%` OR `sentence_ppl_std < 4.0`)).
+  - **`REJECT_AI`**: `binoculars_score < 0.82` OR `ppl < 10.0` OR `top10_pct > 86.0%` OR (`ppl < 10.5` AND (`top10_pct > 82.0%` OR `sentence_ppl_std < 3.5`)).
   - **`PASS`**: clears both gates.
+  - **Human Sweet-Spot (`sweet_spot_ppl_max = 28.0`)**: Once a paragraph reaches `PASS`, `compare` prefers natural academic PPL (`<= 28.0`, or `<= sample_ppl * 1.65` with `--sample`) over over-cooked `PPL 40+` prose, and sets `sweet_spot_warning: true` if a passing paragraph is pushed too high.
+- **Heterogeneous Cross-Check (`--cross-check`)**: Pass `--cross-check` to `score` after reaching `all_pass` (or on final audit) to verify against an independent RoBERTa AI classifier (`fakespot-ai/roberta-base-ai-text-detection-v1`, overridable via `--classifier-model` / `--classifier-threshold`) so single-family Qwen blind spots are exposed explicitly (`agreement`: `both_pass` | `mlx_only_pass` | `classifier_only_pass` | `both_reject`).
 - Never trust visual "sounds human to me" impressions over measured next-token predictability.
 - Never adopt an edit made after scoring without re-running `"$DETECTOR_PY" "$DETECTOR_SCRIPT"` to confirm it still cools AI risk and stays below the gibberish ceiling.
 
@@ -98,11 +100,15 @@ Run the detector on `current_version` (always pass `--sample <sample_path>` to b
 "$DETECTOR_PY" "$DETECTOR_SCRIPT" score --file gan_humanizer_runs/<slug>/versions/v0.md --sample <sample_path> --json
 # Optional stronger 3B Binoculars pair:
 "$DETECTOR_PY" "$DETECTOR_SCRIPT" score --file gan_humanizer_runs/<slug>/versions/v0.md --preset strong --json
+# Heterogeneous RoBERTa cross-family verification (recommended after reaching MLX all_pass):
+"$DETECTOR_PY" "$DETECTOR_SCRIPT" score --file gan_humanizer_runs/<slug>/versions/v0.md --cross-check --json
 ```
 
-Inspect the JSON output (`overall_verdict`, `needs_rewrite`, `hot_paragraphs`, `flagged_ai_paragraphs`, `flagged_gibberish_paragraphs`, `flagged_windows`, `worst_binoculars_score`, `stylometric_distance`, `document`, and `paragraphs[]`):
+Inspect the JSON output (`overall_verdict`, `needs_rewrite`, `hot_paragraphs`, `flagged_ai_paragraphs`, `flagged_gibberish_paragraphs`, `flagged_windows`, `worst_binoculars_score`, `stylometric_distance`, `cross_check`, `document`, and `paragraphs[]`):
 - `stylometric_distance` is `null` unless `--sample <sample_path>` is passed, in which case it reports `ppl_delta`, `top10_pct_delta`, `sentence_len_mean`, `sentence_len_std`, `ttr` (`{target, sample, delta}` each), and `summary` (alongside `sample_baseline`).
-- Each paragraph object also includes two **informational diagnostics** (polish/prompt triggers only — never a gibberish veto):
+- `cross_check` is `null` unless `--cross-check` is passed, in which case it reports `classifier_model`, `document_ai_prob`, `classifier_verdict`, `flagged_paragraphs`, `paragraphs[]`, and `agreement` (`both_pass` / `mlx_only_pass` / `classifier_only_pass` / `both_reject`).
+- Each paragraph object also includes **informational diagnostics** (polish/prompt triggers only — never a gibberish veto):
+  - `sweet_spot_warning`: `true` if a `PASS` paragraph exceeds `sweet_spot_ppl_max` (default `28.0`) — avoid pushing phrasing further into flashy/over-cooked register.
   - `lexical_tells`: list of detected AI clichés / formulaic openers / participle padding / adjacent duplicate verbs (e.g., `cliche:underscore`, `cliche:manifesting`, `summary_opener:In summary,`, `transition_opener:Moreover,`, `participle_padding:highlighting`, `duplicate_adjacent_verb:<lemma>`).
   - `echo_overlap_with_prev`: float (`0.0–1.0`) measuring content 2-gram/3-gram overlap with the immediately preceding prose paragraph (`0.0` for P1; `> 0.15` flags high summary-paragraph left-context echo).
 - If `needs_rewrite` is `false` (`overall_verdict == "PASS"`, zero `REJECT_AI` / `REJECT_GIBBERISH` paragraphs), check Step 4.5 for residual `lexical_tells` and then stop with **`all_pass`**.
@@ -149,10 +155,10 @@ Run `"$DETECTOR_PY" "$DETECTOR_SCRIPT" compare` with `--doc <current_version> --
     gan_humanizer_runs/<slug>/candidates/r{n}_p{k}_C.txt \
   --json
 ```
-*(Append `--sample <sample_path>` whenever a user writing sample is active, and `--preset strong` if the run uses the `strong` preset. `--orig` is optional when `--doc` + `--paragraph` are provided; for standalone paragraphs or a custom prefix file, use `--orig <orig.txt> [--context <prefix.txt>]` instead.)*
+*(Append `--sample <sample_path>` whenever a user writing sample is active, and `--preset strong` if the run uses the `strong` preset. Left context is automatically capped at `--max-prefix-tokens 512` for O(1) speed on 5,000+ word theses while matching full-doc chunk overlap. `--orig` is optional when `--doc` + `--paragraph` are provided; for standalone paragraphs or a custom prefix file, use `--orig <orig.txt> [--context <prefix.txt>]` instead.)*
 
-- Inspect `context`, `recommended_candidate`, `recommended_verdict`, `cooled`, `stylometric_distance`, and `ranking[]` (sorted best→worst with `overall_verdict`, `cooled`, `delta_vs_orig.{ai_risk_score, binoculars_score, ppl, top10_pct, sentence_ppl_std}`, and per-paragraph `paragraphs[].{lexical_tells, echo_overlap_with_prev}`).
-- `compare` automatically disqualifies `REJECT_GIBBERISH` variants, prioritizes non-gibberish `PASS` and `cooled` candidates, and forbids verdict regression (`PASS -> non-PASS`) inside `cooled`. Only consider entries in `ranking[]` where `overall_verdict != "REJECT_GIBBERISH"` and `cooled == true` (`delta_vs_orig.ai_risk_score < 0` with no verdict regression).
+- Inspect `context` (`mode`, `prefix_chars`, `prefix_tokens`, `trimmed`), `recommended_candidate`, `recommended_verdict`, `cooled`, `stylometric_distance`, and `ranking[]` (sorted best→worst with `overall_verdict`, `cooled`, `delta_vs_orig.{ai_risk_score, binoculars_score, ppl, top10_pct, sentence_ppl_std}`, and per-paragraph `paragraphs[].{sweet_spot_warning, lexical_tells, echo_overlap_with_prev}`).
+- `compare` automatically disqualifies `REJECT_GIBBERISH` variants, prioritizes non-gibberish `PASS` and `cooled` candidates, forbids verdict regression (`PASS -> non-PASS`) inside `cooled`, and **among `PASS` candidates prefers natural academic PPL (`<= sweet_spot_ppl_max`) over over-cooked `PPL 40+` prose**. Only consider entries in `ranking[]` where `overall_verdict != "REJECT_GIBBERISH"` and `cooled == true`.
 - Whenever top-level `cooled` is `false`, both `recommended_candidate` and `recommended_verdict` are **guaranteed `null`**. Take `#1` (`recommended_candidate`) first and keep `#2` as runner-up; if `recommended_candidate` is `null`, mark this paragraph unadopted for Round `n` and leave it unchanged.
 
 ### 3b. Isolated Two-Tier Fidelity Gate (`D_fidelity`)
@@ -241,8 +247,9 @@ Statistical `PASS` is necessary, not always sufficient for clean scholarly prose
    *(Include `--sample <sample_path>` and/or `--preset strong` if active.)*
    - Prefer a candidate with `cooled == true` (`recommended_candidate != null`).
    - If a low-risk `PASS` paragraph cannot cool further, adopt a polish candidate **ONLY IF** strict non-regression holds: `overall_verdict == "PASS"` (never `REJECT_AI` or `REJECT_GIBBERISH`), the targeted `lexical_tells` are cleared, and predictability does not materially re-heat (`delta_vs_orig.ai_risk_score <= +2.0` and `delta_vs_orig.top10_pct <= +1.0%`).
-5. **Mandatory `D_fidelity` + Full-Doc Verification**: Run isolated `D_fidelity` (or the Step 3b Swarm fallback into `candidates/polish_fidelity.json`) on each polished paragraph, assemble `candidates/polish_full.md`, and re-run `"$DETECTOR_PY" "$DETECTOR_SCRIPT" score --file gan_humanizer_runs/<slug>/candidates/polish_full.md --json` (with `--sample` / `--preset` if active).
+5. **Mandatory `D_fidelity` + Full-Doc Verification (with `--cross-check`)**: Run isolated `D_fidelity` (or the Step 3b Swarm fallback into `candidates/polish_fidelity.json`) on each polished paragraph, assemble `candidates/polish_full.md`, and re-run `"$DETECTOR_PY" "$DETECTOR_SCRIPT" score --file gan_humanizer_runs/<slug>/candidates/polish_full.md --cross-check --json` (with `--sample` / `--preset` if active).
    - Adopt as `versions/v{n+1}.md` and log a `polish` row in `ledger.md` **ONLY IF** `overall_verdict == "PASS"`, `hot_paragraphs == []`, `flagged_gibberish_paragraphs == []`, and `D_fidelity` passed. Otherwise retain the pre-polish `all_pass` version untouched (`retained`).
+   - Report the independent RoBERTa `cross_check` outcome (`agreement`: `both_pass` vs `mlx_only_pass`, `document_ai_prob`, and `flagged_paragraphs`) in the Final Report. If `agreement == "mlx_only_pass"` and budget remains, you may optionally run 1 structural rewrite pass targeting `cross_check.flagged_paragraphs` (strictly keeping MLX `PASS` and `D_fidelity` `PASS`).
 
 ---
 

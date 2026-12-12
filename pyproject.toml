@@ -1,0 +1,5 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "mlx: live Apple Silicon MLX and RoBERTa model integration tests",
+]
