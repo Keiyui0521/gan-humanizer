@@ -21,7 +21,7 @@ Never stop after a single pass. Never report "started" or "running" as completio
 
 ## Rewriter Model Policy — Gemini 4 Only
 
-**All prose rewriting and generation steps** — Step 2 Best-of-3 variants, Step 3c targeted local repairs, and Step 4.5 post-`all_pass` lexical polish — **MUST run on Gemini 4**:
+**All prose rewriting and generation steps** — Step 2 Best-of-3 variants, Step 3c targeted local repairs, Step 4.5 post-`all_pass` lexical/syntax polish, and Step 4.6 cross-paragraph restructuring — **MUST run on Gemini 4**:
 - Keep the inherited Gemini 4 model for every rewriting pass.
 - When spawning Swarm workers or subagents for rewriting, **do NOT downgrade rewriters to lighter or non-Gemini models** (keep the inherited Gemini 4 model or pin Gemini 4 explicitly), because Gemini 4 produces the most natural human prose without thesaurus salad.
 
@@ -45,7 +45,7 @@ DETECTOR_SCRIPT="$HOME/.agents/skills/gan-humanizer/scripts/ai_detector.py"
   - **`REJECT_AI`**: `binoculars_score < 0.82` OR `ppl < 10.0` OR `top10_pct > 86.0%` OR (`ppl < 10.5` AND (`top10_pct > 82.0%` OR `sentence_ppl_std < 3.5`)).
   - **`PASS`**: clears both gates.
   - **Human Sweet-Spot (`sweet_spot_ppl_max = 28.0`)**: Once a paragraph reaches `PASS`, `compare` prefers natural academic PPL (`<= 28.0`, or `<= sample_ppl * 1.65` with `--sample`) over over-cooked `PPL 40+` prose, and sets `sweet_spot_warning: true` if a passing paragraph is pushed too high.
-- **Heterogeneous Cross-Check (`--cross-check`)**: Pass `--cross-check` to `score` after reaching `all_pass` (or on final audit) to verify against an independent RoBERTa AI classifier (`fakespot-ai/roberta-base-ai-text-detection-v1`, overridable via `--classifier-model` / `--classifier-threshold`) so single-family Qwen blind spots are exposed explicitly (`agreement`: `both_pass` | `mlx_only_pass` | `classifier_only_pass` | `both_reject`).
+- **Heterogeneous Cross-Check (`--cross-check`)**: Pass `--cross-check` to both `compare` (joint MLX + RoBERTa Best-of-3 voting, ~0.15s overhead on MPS) and `score` (full-document audit) to verify against an independent RoBERTa AI classifier (`fakespot-ai/roberta-base-ai-text-detection-v1`, overridable via `--classifier-model` / `--classifier-threshold`, default `0.50`) so single-family Qwen blind spots are exposed explicitly (`agreement`: `both_pass` | `mlx_only_pass` | `classifier_only_pass` | `both_reject`). If full-doc `score --cross-check` finishes as `mlx_only_pass`, run **Step 4.6** to dissolve the underlying essay skeleton.
 - Never trust visual "sounds human to me" impressions over measured next-token predictability.
 - Never adopt an edit made after scoring without re-running `"$DETECTOR_PY" "$DETECTOR_SCRIPT"` to confirm it still cools AI risk and stays below the gibberish ceiling.
 
@@ -67,14 +67,21 @@ gan_humanizer_runs/<slug>/
 
 ## Step 0 — Freeze Meaning Checklist (`warrants.md`)
 
-Before rewriting a single sentence, extract **only semantic invariants** from the input into `gan_humanizer_runs/<slug>/warrants.md`:
+Before rewriting a single sentence, split the source text in `gan_humanizer_runs/<slug>/warrants.md` into **Frozen Substance** vs. **AI Structural Filler**:
 
-1. **Claims + Warrants + Qualifications**: List every claim together with its supporting reason/warrant (including short prepositional or subordinate-clause warrants that look like modifiers) and its epistemic scope/qualification.
+### A. Frozen Substance (100% preserved)
+1. **Claims + Warrants + Qualifications**: List every concrete claim together with its supporting reason/warrant (including short prepositional or subordinate-clause warrants that look like modifiers) and its epistemic scope/qualification.
 2. **Theoretical Attributions**: Record every contested position attributed to a theory or scholar (e.g., `CDT insists...`, `Ahmed argues...`, `the interventionist account holds...`). These must never be flattened into unattributed statements of fact.
 3. **Field-Specific Precision Terms**: Record technical terms that carry compressed disciplinary meaning or judgment (e.g., `conflates`, `epiphenomenal`, `supervenes`, `defeasible`).
 4. **Exact Citations, Numbers & Protected Sections**: List every citation (`Ahmed (2014)`, `[E1]`), statistic, exact quote, equation, or user-marked protected block.
 
-**Lock meaning, NOT wording or sentence order.** Do not lock phrasing, discourse markers, sentence lengths, or paragraph templates.
+### B. AI Structural Filler (allowed to compress or cut — DO NOT freeze or veto in `D_fidelity`)
+Explicitly mark stock LLM scaffolding that carries zero substantive argument so `D_fidelity` never forces you to preserve it:
+- **Formulaic intro roadmaps** (e.g., `"This essay explores X, Y, and Z"`, `"In this paper, we examine..."`)
+- **Generic significance puffery** (e.g., `"holds major standing across literature"`, `"remains a timeless cornerstone"`)
+- **Preachy per-paragraph moral wrap-up sentences** (e.g., `"prompts readers to reflect on their own moral responsibilities"`, `"invites us to reconsider how we live"`)
+
+**Lock Frozen Substance, NOT wording, sentence order, or AI scaffolding.** Do not lock phrasing, discourse markers, sentence lengths, paragraph counts, or formulaic templates.
 
 Also in Step 0:
 - Save the untouched source text to `versions/v0.md` and set `current_version = v0`.
@@ -109,9 +116,9 @@ Inspect the JSON output (`overall_verdict`, `needs_rewrite`, `hot_paragraphs`, `
 - `cross_check` is `null` unless `--cross-check` is passed, in which case it reports `classifier_model`, `document_ai_prob`, `classifier_verdict`, `flagged_paragraphs`, `paragraphs[]`, and `agreement` (`both_pass` / `mlx_only_pass` / `classifier_only_pass` / `both_reject`).
 - Each paragraph object also includes **informational diagnostics** (polish/prompt triggers only — never a gibberish veto):
   - `sweet_spot_warning`: `true` if a `PASS` paragraph exceeds `sweet_spot_ppl_max` (default `28.0`) — avoid pushing phrasing further into flashy/over-cooked register.
-  - `lexical_tells`: list of detected AI clichés / formulaic openers / participle padding / adjacent duplicate verbs (e.g., `cliche:underscore`, `cliche:manifesting`, `summary_opener:In summary,`, `transition_opener:Moreover,`, `participle_padding:highlighting`, `duplicate_adjacent_verb:<lemma>`).
+  - `lexical_tells`: list of detected AI clichés, formulaic openers, participle padding, adjacent duplicate verbs, and RoBERTa-sensitive advanced LLM syntax tags (e.g., `cliche:underscore`, `cliche:manifesting`, `summary_opener:In summary,`, `transition_opener:Moreover,`, `participle_padding:highlighting`, `duplicate_adjacent_verb:<lemma>`, `syntax_opener_participle:<word>`, `syntax_with_participle:<phrase>`, `syntax_trailing_participle:<verb>`, `syntax_balanced_semicolon`).
   - `echo_overlap_with_prev`: float (`0.0–1.0`) measuring content 2-gram/3-gram overlap with the immediately preceding prose paragraph (`0.0` for P1; `> 0.15` flags high summary-paragraph left-context echo).
-- If `needs_rewrite` is `false` (`overall_verdict == "PASS"`, zero `REJECT_AI` / `REJECT_GIBBERISH` paragraphs), check Step 4.5 for residual `lexical_tells` and then stop with **`all_pass`**.
+- If `needs_rewrite` is `false` (`overall_verdict == "PASS"`, zero `REJECT_AI` / `REJECT_GIBBERISH` paragraphs), check Step 4.5 for residual `lexical_tells` and run `--cross-check` (triggering Step 4.6 if `mlx_only_pass`) before stopping with **`all_pass`**.
 - Otherwise, record the baseline row (`v0`) in `ledger.md` (using `document.ppl`, `document.top10_pct`, `document.sentence_ppl_std`, and `hot_paragraphs`) and list only the flagged `paragraphs[i]` along with their `reasons`, `hot_sentences`, `longest_top10_runs`, `lexical_tells`, and `echo_overlap_with_prev`.
 - **Leave all `PASS` and `SKIP` paragraphs completely untouched** during statistical cooling rounds. Do not rewrite passing paragraphs.
 
@@ -129,11 +136,20 @@ For **each flagged `REJECT_AI` / `REJECT_GIBBERISH` paragraph** (`paragraph_id =
 - **Variant B — High Density + Clustered Burstiness**: Group 2–3 dense analytical sentences together where the argument is hardest, followed by a crisp, short release sentence. Cluster complexity naturally; never alternate mechanically short-long-short-long.
 - **Variant C — Non-Default Accurate Phrasing + Stripped Connectives**: Replace high-probability default verbs and phrasing with accurate, slightly less predictable scholarly verbs; cut mechanical paragraph-opening connectives (`However`, `Moreover`, `Furthermore`, `Nevertheless`, `Consequently`); replace over-explicit repeated noun phrases with natural pronouns or short demonstratives (`this view`, `the account`, `it`) once context is clear.
 
+**Plain SVO Academic Prose + Anti-Advanced-LLM-Syntax Ban (RoBERTa Defense):**
+After cutting obvious cliché words, LLMs routinely fall back to four high-signal syntactic templates that RoBERTa classifiers catch immediately (flagged in `lexical_tells` as `syntax_*`). **Ban all four across every variant:**
+1. **Sentence-opening participial clauses** (`syntax_opener_participle:<word>`): no `Spanning 700 verses, ...`, `Overwhelmed at the prospect, ...`, `Faced with ...`, `Grounded in ...`.
+2. **Mid-sentence `, with [person/concept] [V-ing]`** (`syntax_with_participle:<phrase>`): no `..., with Krishna explaining...`, `..., with Arjuna embodying...`.
+3. **Trailing `, [V-ing]` wrap-up clauses** (`syntax_trailing_participle:<verb>`): no `..., insisting that...`, `..., placing ... at the center...`, `..., revealing...`.
+4. **Balanced semicolon antithesis** (`syntax_balanced_semicolon`): no symmetric two-clause pairs like `X pulls one way; Y pulls the other.` (ordinary citation semicolons like `(Lewis 1981; Ahmed 2014)` remain fine).
+
+Default to **clear, direct Subject-Verb-Object (SVO) sentences** with uneven, natural academic cadence. Cut or compress any AI Structural Filler listed in `warrants.md` (intro roadmaps, significance puffery, preachy wrap-ups) instead of paraphrasing it.
+
 **Summary-Paragraph / Left-Context Echo Rule:**
-- Whenever paragraph `k` is a summary/conclusion paragraph (e.g., `summary_opener:*` in `lexical_tells` or a closing recap of `P_{k-1}`) **OR** `echo_overlap_with_prev > 0.15`, explicitly instruct **Variant A** and **Variant C** to vary the syntactic frame and avoid verbatim noun-phrase echo of terms just introduced in `P_{k-1}` (use concise synthesis, fresh grammatical framing, or clear demonstratives instead of repeating multi-word phrases verbatim), while preserving every frozen warrant from `warrants.md`.
+- Whenever paragraph `k` is a summary/conclusion paragraph (e.g., `summary_opener:*` in `lexical_tells` or a closing recap of `P_{k-1}`) **OR** `echo_overlap_with_prev > 0.15`, explicitly instruct **Variant A** and **Variant C** to vary the syntactic frame and avoid verbatim noun-phrase echo of terms just introduced in `P_{k-1}` (use concise synthesis, fresh grammatical framing, or clear demonstratives instead of repeating multi-word phrases verbatim), while preserving every Frozen Substance item from `warrants.md`.
 
 **Non-negotiable prose constraints across all 3 variants:**
-- Preserve every semantic invariant from `warrants.md` that belongs to this paragraph.
+- Preserve 100% of Frozen Substance from `warrants.md` that belongs to this paragraph.
 - Never game perplexity with typos, broken syntax, unidiomatic thesaurus salad, or awkward filler. Every variant must read like competent human writing.
 - If a prior round failed on this paragraph, inspect its failure notes in `ledger.md` and avoid repeating the same structure.
 
@@ -141,9 +157,9 @@ For **each flagged `REJECT_AI` / `REJECT_GIBBERISH` paragraph** (`paragraph_id =
 
 ## Step 3 — Local Logprob Selection + Two-Tier Fidelity Gate
 
-### 3a. Local Logprob Selection (`compare`)
+### 3a. Joint MLX + RoBERTa Candidate Selection (`compare --cross-check`)
 
-Run `"$DETECTOR_PY" "$DETECTOR_SCRIPT" compare` with `--doc <current_version> --paragraph <k>` so both models condition on the exact preceding document text (`paragraphs 1..k-1`) while scoring metrics strictly over paragraph `k`. Always pass `--doc` + `--paragraph` on multi-paragraph documents (especially `k > 1`) — scoring a later paragraph in isolation causes cold-start PPL inflation on prior acronyms/entities and mismatches full-doc `score`.
+Run `"$DETECTOR_PY" "$DETECTOR_SCRIPT" compare` with `--doc <current_version> --paragraph <k> --cross-check` so MLX models condition on the exact preceding document text (`paragraphs 1..k-1`) while ranking candidates **jointly on MLX + RoBERTa** (classifier loads once per `compare` call, ~0.15s overhead on MPS). Always pass `--doc` + `--paragraph` on multi-paragraph documents (especially `k > 1`) — scoring a later paragraph in isolation causes cold-start PPL inflation on prior acronyms/entities and mismatches full-doc `score`.
 
 ```bash
 "$DETECTOR_PY" "$DETECTOR_SCRIPT" compare \
@@ -153,12 +169,14 @@ Run `"$DETECTOR_PY" "$DETECTOR_SCRIPT" compare` with `--doc <current_version> --
     gan_humanizer_runs/<slug>/candidates/r{n}_p{k}_A.txt \
     gan_humanizer_runs/<slug>/candidates/r{n}_p{k}_B.txt \
     gan_humanizer_runs/<slug>/candidates/r{n}_p{k}_C.txt \
+  --cross-check \
   --json
 ```
-*(Append `--sample <sample_path>` whenever a user writing sample is active, and `--preset strong` if the run uses the `strong` preset. Left context is automatically capped at `--max-prefix-tokens 512` for O(1) speed on 5,000+ word theses while matching full-doc chunk overlap. `--orig` is optional when `--doc` + `--paragraph` are provided; for standalone paragraphs or a custom prefix file, use `--orig <orig.txt> [--context <prefix.txt>]` instead.)*
+*(Append `--sample <sample_path>` whenever a user writing sample is active, `--preset strong` if the run uses the `strong` preset, and optional `--classifier-model <id>` / `--classifier-threshold <float>` if overriding the default `fakespot-ai/roberta-base-ai-text-detection-v1` / `0.50`. Left context is automatically capped at `--max-prefix-tokens 512` for O(1) speed on 5,000+ word theses while matching full-doc chunk overlap. `--orig` is optional when `--doc` + `--paragraph` are provided; for standalone paragraphs or a custom prefix file, use `--orig <orig.txt> [--context <prefix.txt>]` instead. Omit `--cross-check` only when running strictly offline without PyTorch/RoBERTa.)*
 
-- Inspect `context` (`mode`, `prefix_chars`, `prefix_tokens`, `trimmed`), `recommended_candidate`, `recommended_verdict`, `cooled`, `stylometric_distance`, and `ranking[]` (sorted best→worst with `overall_verdict`, `cooled`, `delta_vs_orig.{ai_risk_score, binoculars_score, ppl, top10_pct, sentence_ppl_std}`, and per-paragraph `paragraphs[].{sweet_spot_warning, lexical_tells, echo_overlap_with_prev}`).
-- `compare` automatically disqualifies `REJECT_GIBBERISH` variants, prioritizes non-gibberish `PASS` and `cooled` candidates, forbids verdict regression (`PASS -> non-PASS`) inside `cooled`, and **among `PASS` candidates prefers natural academic PPL (`<= sweet_spot_ppl_max`) over over-cooked `PPL 40+` prose**. Only consider entries in `ranking[]` where `overall_verdict != "REJECT_GIBBERISH"` and `cooled == true`.
+- Inspect `context` (`mode`, `prefix_chars`, `prefix_tokens`, `trimmed`), `cross_check_meta` (`classifier_model`, `device`, `threshold`, `load_seconds`, `scoring_seconds`; `null` if `--cross-check` is omitted), `recommended_candidate`, `recommended_verdict`, `cooled`, `stylometric_distance`, and `ranking[]` (sorted best→worst with `overall_verdict`, `cooled`, `delta_vs_orig.{ai_risk_score, binoculars_score, ppl, top10_pct, sentence_ppl_std}`, per-paragraph `paragraphs[].{sweet_spot_warning, lexical_tells, echo_overlap_with_prev}`, and — when `--cross-check` is active — `classifier_ai_prob`, `classifier_verdict`, `agreement`, and `delta_classifier_ai_prob` on both `original` and each `ranking[]` entry).
+- With `--cross-check`, `compare` automatically disqualifies `REJECT_GIBBERISH` variants and prioritizes **`both_pass` ahead of MLX-only `PASS` (`mlx_only_pass`) ahead of non-`PASS`**, then `cooled`, then lower combined MLX + RoBERTa risk with a sweet-spot over-cooking penalty (`<= sweet_spot_ppl_max`), preventing MLX-only false passes from ever being selected over a true `both_pass` candidate.
+- Under `--cross-check`, a candidate also counts as `cooled` when MLX stays `PASS` (`delta_vs_orig.ai_risk_score <= +5.0`, zero regression/gibberish) AND RoBERTa improves materially (`delta_classifier_ai_prob <= -0.10` or flips `REJECT_AI -> PASS`), while guarding against `both_pass` regression. Only consider entries in `ranking[]` where `overall_verdict != "REJECT_GIBBERISH"` and `cooled == true`.
 - Whenever top-level `cooled` is `false`, both `recommended_candidate` and `recommended_verdict` are **guaranteed `null`**. Take `#1` (`recommended_candidate`) first and keep `#2` as runner-up; if `recommended_candidate` is `null`, mark this paragraph unadopted for Round `n` and leave it unchanged.
 
 ### 3b. Isolated Two-Tier Fidelity Gate (`D_fidelity`)
@@ -179,18 +197,19 @@ Pass the subagent **ONLY**:
 >
 > Apply this strict Two-Tier Rubric:
 >
-> **HARD VETO (return `pass: false` if ANY occur):**
-> 1. Dropped, inverted, or distorted claim, supporting warrant/reason, or epistemic qualification.
+> **HARD VETO (return `pass: false` if ANY occur against Frozen Substance):**
+> 1. Dropped, inverted, or distorted substantive claim, supporting warrant/reason, or epistemic qualification from Frozen Substance.
 > 2. Flattened theoretical attribution (e.g., turning "CDT insists X" or "Ahmed argues X" into bare unattributed "X").
 > 3. Altered, missing, or fabricated citation, number, exact quote, or protected field-specific precision term.
 > 4. Awkward, ungrammatical, or unnatural prose (e.g., thesaurus salad, broken syntax, or gibberish).
 >
 > **EXPLICITLY ALLOWED (DO NOT veto for any of these):**
-> 1. Reordered premise/conclusion, inverted clauses, or changed paragraph internal flow.
-> 2. Removed or informalized discourse connectives (`However`, `Moreover`, `Furthermore` cut or replaced with `But`, `Still`, or no connective).
-> 3. Natural pronouns or short demonstratives (`this view`, `it`) replacing repeated full noun phrases when the referent is unambiguous.
-> 4. Uneven paragraph or sentence lengths, including clustered dense sentences followed by a short sentence.
-> 5. Accurate non-default scholarly verbs or phrasing that preserve the exact claim and precision.
+> 1. Reordered premise/conclusion, inverted clauses, merged/split paragraphs, or reordered argument threads across paragraphs (as long as 100% of Frozen Substance is preserved).
+> 2. Compressed or deleted **AI Structural Filler** listed in `warrants.md`: formulaic intro roadmaps (`"This essay explores X, Y, and Z"`), generic significance puffery (`"holds major standing across literature"`), and preachy per-paragraph moral wrap-up sentences (`"prompts readers to reflect on their own moral responsibilities"`).
+> 3. Removed or informalized discourse connectives (`However`, `Moreover`, `Furthermore` cut or replaced with `But`, `Still`, or no connective).
+> 4. Natural pronouns or short demonstratives (`this view`, `it`) replacing repeated full noun phrases when the referent is unambiguous.
+> 5. Uneven paragraph or sentence lengths, plain direct SVO sentences, or clustered dense sentences followed by a short sentence.
+> 6. Accurate non-default scholarly verbs or phrasing that preserve the exact claim and precision.
 >
 > Return ONLY a JSON object:
 > `{"pass": true, "vetoes": [{"category": "warrant|attribution|citation|prose", "item": "exact item from warrants.md or quote from candidate", "reason": "brief concrete explanation"}], "repair_hint": "minimal local fix if pass is false, else empty string"}`
@@ -198,7 +217,7 @@ Pass the subagent **ONLY**:
 ### 3c. Handling a Fidelity Veto
 
 If Candidate `#1` receives `pass: false` from `D_fidelity`, choose **one** fallback path:
-1. **1 Targeted Local Repair (Gemini 4)**: Fix only the exact vetoed item(s) in Candidate `#1` using `repair_hint` without reverting the structural de-AI gains. **Re-score the repaired paragraph in-context with `"$DETECTOR_PY" "$DETECTOR_SCRIPT" compare --doc gan_humanizer_runs/<slug>/versions/<current_version>.md --paragraph <k> --candidates <repaired> --json`** (plus `--sample` / `--preset` if active) to verify `cooled == true`, `recommended_candidate != null`, and `overall_verdict != "REJECT_GIBBERISH"`, **and re-run `D_fidelity`**.
+1. **1 Targeted Local Repair (Gemini 4)**: Fix only the exact vetoed item(s) in Candidate `#1` using `repair_hint` without reverting the structural de-AI gains. **Re-score the repaired paragraph in-context with `"$DETECTOR_PY" "$DETECTOR_SCRIPT" compare --doc gan_humanizer_runs/<slug>/versions/<current_version>.md --paragraph <k> --candidates <repaired> --cross-check --json`** (plus `--sample` / `--preset` if active) to verify `cooled == true`, `recommended_candidate != null`, and `overall_verdict != "REJECT_GIBBERISH"`, **and re-run `D_fidelity`**.
 2. **Test Candidate `#2`**: Submit the runner-up non-gibberish candidate from `compare` to a fresh `D_fidelity` subagent.
 
 If neither path passes both the detector improvement check and `D_fidelity`, leave that paragraph unchanged for Round `n`.
@@ -223,33 +242,58 @@ If neither path passes both the detector improvement check and `D_fidelity`, lea
    - `Fidelity`: `PASS` / `VETO -> repaired PASS` / `VETO (retained)`
    - `Decision`: `baseline` / `adopted (v{n})` / `retained`
 4. **Stop Conditions** (check after every round):
-   - **`all_pass`**: `needs_rewrite == false` (`overall_verdict == "PASS"`, zero `REJECT_AI` / `REJECT_GIBBERISH` paragraphs) and `D_fidelity` passed -> run **Step 4.5** if residual lexical tells exist, then **STOP**.
+   - **`all_pass`**: `needs_rewrite == false` (`overall_verdict == "PASS"`, zero `REJECT_AI` / `REJECT_GIBBERISH` paragraphs) and `D_fidelity` passed -> run **Step 4.5** if residual lexical/syntax tells exist, verify with `score --cross-check --json`, run **Step 4.6** if `agreement == "mlx_only_pass"`, then **STOP**.
    - **`stalled`**: **2 consecutive unadopted rounds** -> **STOP** (avoid endless churn; surface exact remaining `hot_sentences` for quick manual editing).
    - **`max_iterations`**: Completed round `max_iterations` (default `4`, range `1–6`) -> **STOP**.
 
 ---
 
-## Step 4.5 — Post-`all_pass` Lexical Anti-AI Sweep (1-Pass Polish Gate)
+## Step 4.5 — Post-`all_pass` Lexical & Syntax Sweep (1-Pass Polish Gate)
 
-Statistical `PASS` is necessary, not always sufficient for clean scholarly prose. Once all paragraphs reach `PASS`:
+Statistical `PASS` is necessary, not always sufficient for clean scholarly prose. Once all paragraphs reach MLX `PASS`:
 
-1. **Inspect Residual Tells**: Check every paragraph's `lexical_tells` array from `ai_detector.py score --json` (`cliche:*`, `summary_opener:*`, `transition_opener:*`, `transition_overuse:*`, `participle_padding:*`, `duplicate_adjacent_verb:<lemma>`) **plus** a quick manual scan against `academic-humanizer` / `humanizer` residual clichés (e.g., `underscore`, `manifesting`, duplicate uncommon verbs across adjacent paragraphs, mechanical transitions, participle padding).
-2. **Skip if Clean**: If no residual tells or clichés remain, skip polish and proceed directly to the Final Report.
-3. **1 Targeted Lexical Polish Pass (Gemini 4 Only)**: If residual tells exist, edit **ONLY** the affected paragraph(s) (leave all clean paragraphs byte-identical) and save 1–3 surgical polish candidate(s) to `candidates/polish_p{k}_A.txt` (and `B`/`C` if testing alternatives).
-4. **Strict In-Context Non-Regression Gate (`compare`)**: For each polished paragraph `k`, run:
+1. **Inspect Residual Tells**: Check every paragraph's `lexical_tells` array from `ai_detector.py score --json` (`cliche:*`, `summary_opener:*`, `transition_opener:*`, `transition_overuse:*`, `participle_padding:*`, `duplicate_adjacent_verb:<lemma>`, plus all four RoBERTa-sensitive `syntax_*` tags: `syntax_opener_participle:*`, `syntax_with_participle:*`, `syntax_trailing_participle:*`, `syntax_balanced_semicolon`) **plus** a quick manual scan against `academic-humanizer` / `humanizer` residual clichés.
+2. **Skip Polish if Clean**: If no residual tells or clichés remain, skip directly to running `score --file <current_version> --cross-check --json` (Step 4.6 check) and then the Final Report.
+3. **1 Targeted Lexical/Syntax Polish Pass (Gemini 4 Only)**: If residual tells exist, edit **ONLY** the affected paragraph(s) (leave all clean paragraphs byte-identical) using plain direct SVO prose and save 1–3 surgical polish candidate(s) to `candidates/polish_p{k}_A.txt` (and `B`/`C` if testing alternatives).
+4. **Strict In-Context Non-Regression Gate (`compare --cross-check`)**: For each polished paragraph `k`, run:
    ```bash
    "$DETECTOR_PY" "$DETECTOR_SCRIPT" compare \
      --doc gan_humanizer_runs/<slug>/versions/<current_version>.md \
      --paragraph <k> \
      --candidates gan_humanizer_runs/<slug>/candidates/polish_p{k}_A.txt \
+     --cross-check \
      --json
    ```
    *(Include `--sample <sample_path>` and/or `--preset strong` if active.)*
-   - Prefer a candidate with `cooled == true` (`recommended_candidate != null`).
-   - If a low-risk `PASS` paragraph cannot cool further, adopt a polish candidate **ONLY IF** strict non-regression holds: `overall_verdict == "PASS"` (never `REJECT_AI` or `REJECT_GIBBERISH`), the targeted `lexical_tells` are cleared, and predictability does not materially re-heat (`delta_vs_orig.ai_risk_score <= +2.0` and `delta_vs_orig.top10_pct <= +1.0%`).
+   - Prefer a candidate with `cooled == true` (`recommended_candidate != null`, ideally `agreement == "both_pass"`).
+   - If a low-risk `PASS` paragraph cannot cool further, adopt a polish candidate **ONLY IF** strict non-regression holds: `overall_verdict == "PASS"` (never `REJECT_AI` or `REJECT_GIBBERISH`), no `both_pass -> mlx_only_pass` regression, the targeted `lexical_tells` (including `syntax_*`) are cleared, and predictability does not materially re-heat (`delta_vs_orig.ai_risk_score <= +2.0` and `delta_vs_orig.top10_pct <= +1.0%`).
 5. **Mandatory `D_fidelity` + Full-Doc Verification (with `--cross-check`)**: Run isolated `D_fidelity` (or the Step 3b Swarm fallback into `candidates/polish_fidelity.json`) on each polished paragraph, assemble `candidates/polish_full.md`, and re-run `"$DETECTOR_PY" "$DETECTOR_SCRIPT" score --file gan_humanizer_runs/<slug>/candidates/polish_full.md --cross-check --json` (with `--sample` / `--preset` if active).
    - Adopt as `versions/v{n+1}.md` and log a `polish` row in `ledger.md` **ONLY IF** `overall_verdict == "PASS"`, `hot_paragraphs == []`, `flagged_gibberish_paragraphs == []`, and `D_fidelity` passed. Otherwise retain the pre-polish `all_pass` version untouched (`retained`).
-   - Report the independent RoBERTa `cross_check` outcome (`agreement`: `both_pass` vs `mlx_only_pass`, `document_ai_prob`, and `flagged_paragraphs`) in the Final Report. If `agreement == "mlx_only_pass"` and budget remains, you may optionally run 1 structural rewrite pass targeting `cross_check.flagged_paragraphs` (strictly keeping MLX `PASS` and `D_fidelity` `PASS`).
+   - Check `cross_check.agreement`: if `agreement == "both_pass"`, proceed to the Final Report. If `agreement == "mlx_only_pass"`, trigger **Step 4.6** below.
+
+---
+
+## Step 4.6 — Cross-Paragraph Restructuring Pass (On `mlx_only_pass`)
+
+Whenever full-doc `score --cross-check --json` returns `agreement == "mlx_only_pass"` (MLX passed, but RoBERTa still flags paragraphs because the underlying 5-paragraph / Theme-1–2–3 essay skeleton survived 1-to-1 paragraph rewriting):
+
+1. **Break 1-to-1 Paragraph Cloning (Gemini 4 Only)**: Author **2–3 full-document** (or multi-paragraph block) structural rewrites saved to `candidates/restruct_A.md`, `candidates/restruct_B.md` (and `restruct_C.md`) that:
+   - **Merge and/or split paragraphs** so the draft no longer mirrors the source's paragraph-by-paragraph skeleton (break the intro-roadmap + identical Theme-1/Theme-2/Theme-3 wrap-up cadence).
+   - **Reorder argument threads across paragraphs** where the exposition stays clear and logical.
+   - **Cut all AI Structural Filler** from `warrants.md` (intro roadmaps, generic puffery, preachy moral wrap-ups) and eliminate all 4 banned `syntax_*` patterns in favor of plain, direct SVO sentences with uneven academic rhythm.
+   - **Preserve 100% of Frozen Substance** in `warrants.md` (every substantive claim, warrant, qualification, attribution, precision term, citation, number, and quote).
+2. **Score Each Restructured Full Candidate (`score --cross-check`)**:
+   ```bash
+   "$DETECTOR_PY" "$DETECTOR_SCRIPT" score \
+     --file gan_humanizer_runs/<slug>/candidates/restruct_A.md \
+     --cross-check --json
+   ```
+   *(Run on each `restruct_*.md`, appending `--sample <sample_path>` and/or `--preset strong` if active.)*
+   - Select the best candidate where `overall_verdict == "PASS"`, `flagged_gibberish_paragraphs == []`, and `cross_check.agreement == "both_pass"` (preferring lower `cross_check.document_ai_prob`, zero `syntax_*` tells, and natural academic PPL inside or closest to `sweet_spot_ppl_max`).
+3. **Full-Document Isolated `D_fidelity` Audit**: Submit the selected restructured full draft alongside the frozen `warrants.md` and `versions/v0.md` to a fresh isolated `D_fidelity` subagent (or the Step 3b Swarm fallback saved to `candidates/restruct_fidelity.json`). Verify 100% of Frozen Substance items pass before adopting (applying `EXPLICITLY ALLOWED` for merged/split paragraphs and removed AI Structural Filler).
+4. **Adopt or Retain**:
+   - Adopt as `versions/v{n+1}.md`, update `current_version`, and append a `restruct` row to `ledger.md` **ONLY IF** MLX `overall_verdict == "PASS"`, `flagged_gibberish_paragraphs == []`, `cross_check.agreement == "both_pass"` (or materially lowers `cross_check.document_ai_prob` without MLX/gibberish regression), and full-document `D_fidelity` passes.
+   - Otherwise retain the prior accepted version untouched (`retained`) and surface the remaining `cross_check.flagged_paragraphs` in the Final Report.
 
 ---
 
@@ -258,9 +302,9 @@ Statistical `PASS` is necessary, not always sufficient for clean scholarly prose
 When a stop condition is reached, present a concise final report containing:
 1. **Terminal status**: `all_pass` | `stalled` | `max_iterations` | `blocked`
 2. **Final accepted version**: clickable link to `versions/v{best}.md` (plus links to `warrants.md` and `ledger.md`)
-3. **Numeric cooling curve**: full `v0 -> v{best}` summary table from `ledger.md` (including `stylometric_distance.summary` if `--sample` was active, and whether Step 4.5 lexical polish ran or was skipped)
-4. **Fidelity confirmation**: confirm 0 dropped warrants, attributions, citations, or precision terms
-5. **Remaining hot spots (if not `all_pass`)**: exact stubborn paragraph numbers and highest-predictability sentences so the user can tweak them directly in seconds
+3. **Numeric cooling curve & Cross-Check**: full `v0 -> v{best}` summary table from `ledger.md`, the final `cross_check` result (`agreement`, `document_ai_prob`, `flagged_paragraphs`), residual `syntax_*` / `lexical_tells` count, `stylometric_distance.summary` if `--sample` was active, and whether Step 4.5 / Step 4.6 ran or was skipped
+4. **Fidelity confirmation**: confirm 0 dropped Frozen Substance warrants, attributions, citations, or precision terms
+5. **Remaining hot spots (if not `all_pass` or `mlx_only_pass`)**: exact stubborn paragraph numbers and highest-predictability sentences so the user can tweak them directly in seconds
 
 ---
 

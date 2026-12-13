@@ -17,9 +17,11 @@ MLX 4-bit model pair (default: Qwen2.5-1.5B-4bit + Qwen2.5-1.5B-Instruct-4bit):
 
 Subcommands:
   score   --file <path_or_dash> [--sample <path>] [--preset fast|strong] [--model <id>]
-          [--observer-model <id>] [--single-model] [--window-sentences 5] [--window-stride 2] [--json]
+          [--observer-model <id>] [--single-model] [--window-sentences 5] [--window-stride 2]
+          [--cross-check] [--classifier-model <id>] [--classifier-threshold <float>] [--json]
   compare --orig <path> --candidates <p1> <p2> ... [--sample <path>] [--preset fast|strong]
-          [--model <id>] [--observer-model <id>] [--single-model] [--json]
+          [--model <id>] [--observer-model <id>] [--single-model]
+          [--cross-check] [--classifier-model <id>] [--classifier-threshold <float>] [--json]
 """
 
 from __future__ import annotations
@@ -245,6 +247,101 @@ _PARTICIPLE_PADDING_RE = re.compile(
     re.IGNORECASE,
 )
 
+# RoBERTa-sensitive "advanced LLM syntax" tells (informational polish triggers ONLY)
+_SYNTAX_TRAILING_PARTICIPLE_RE = re.compile(
+    r"(?:,|—|--)\s+"
+    r"(insisting|placing|casting|leaving|turning|rendering|signaling|revealing|"
+    r"suggesting|offering|creating|shaping|serving|marking)"
+    r"\s+(?!and\b|or\b)[A-Za-z0-9\"“'‘]",
+    re.IGNORECASE,
+)
+
+_SYNTAX_OPENER_ING_RE = re.compile(
+    r"^([A-Z][a-z]{2,}ing)\s+([^.;:?!]{1,140}?),"
+)
+_SYNTAX_OPENER_PAST_RE = re.compile(
+    r"^([A-Z][a-z]{2,}ed|Driven|Drawn|Built|Torn|Caught|Born|Woven|Bound|Struck|Cast|"
+    r"Forgotten|Shaken|Broken|Sworn|Held|Set)\s+"
+    r"(by|with|in|on|at|to|from|into|between|among|through|across|around|over|under|"
+    r"against|toward|towards|as|within|upon|for)\b([^.;:?!]{0,140}?),"
+)
+_SYNTAX_OPENER_ING_EXCLUDED = frozenset(
+    {
+        "during", "regarding", "concerning", "according", "including", "excluding",
+        "pending", "notwithstanding", "interesting", "surprising", "striking",
+        "nothing", "something", "everything", "anything", "morning", "evening",
+        "spring", "thing", "king", "ring", "wing", "string", "ceiling", "meaning",
+        "feeling", "understanding", "reasoning", "training", "learning", "writing",
+        "reading", "finding", "funding", "building", "setting", "meeting", "standing",
+        "timing", "scaling", "sampling", "decoding", "encoding", "modeling", "testing",
+        "teaching",
+    }
+)
+_SYNTAX_OPENER_PAST_EXCLUDED = frozenset(
+    {
+        "indeed", "based", "compared", "related", "united", "hundred", "thousand",
+        "speed", "breed", "creed", "freed", "greed", "bleed", "steed",
+    }
+)
+_SYNTAX_OPENER_SUBORDINATORS = frozenset(
+    {
+        "that", "which", "who", "whom", "whose", "when", "while", "where", "what",
+        "how", "why", "if", "whether", "because", "although", "though", "since", "as",
+    }
+)
+_SYNTAX_OPENER_MAIN_VERBS = frozenset(
+    {
+        "is", "are", "was", "were", "am", "be", "has", "have", "had", "does", "did",
+        "can", "could", "will", "would", "shall", "should", "may", "might", "must",
+        "remains", "requires", "helps", "leads", "makes", "produces", "allows",
+        "creates", "causes", "means", "proves", "suggests", "shows", "reduces",
+        "increases", "improves", "prevents", "becomes", "takes", "gives", "brings",
+        "provides", "offers", "demands",
+    }
+)
+_SYNTAX_OPENER_PARENTHETICAL_RE = re.compile(
+    r"^\s*(?:however|though|therefore|moreover|furthermore|nevertheless|indeed|"
+    r"for\s+example|for\s+instance|in\s+contrast|by\s+contrast|in\s+turn|"
+    r"of\s+course|on\s+the\s+other\s+hand)\s*,",
+    re.IGNORECASE,
+)
+
+_SYNTAX_WITH_PARTICIPLE_RE = re.compile(
+    r"(?:,|—|--)\s+with\s+([A-Za-z0-9'’-]+(?:\s+[A-Za-z0-9'’-]+){0,4})\s+([a-z]{3,}ing)\b"
+)
+_SYNTAX_WITH_NP_BAD_END = frozenset(
+    {
+        "the", "a", "an", "this", "that", "these", "those", "my", "your", "his",
+        "her", "its", "our", "their", "some", "any", "no", "each", "every", "one",
+        "two", "three", "many", "much", "more", "most", "few", "several", "various",
+        "very", "quite", "rather", "such", "of", "in", "on", "at", "for", "to",
+        "by", "from", "as", "and", "or", "but", "without", "into", "onto", "over",
+        "under", "between", "among", "through", "about", "than", "like", "not",
+    }
+)
+_SYNTAX_WITH_NP_CLAUSE_WORDS = frozenset(
+    {
+        "is", "are", "was", "were", "has", "have", "had", "that", "which", "who",
+        "whom", "whose", "when", "while", "where", "because", "although", "though",
+        "if", "whether",
+    }
+)
+_SYNTAX_WITH_ING_EXCLUDED = frozenset(
+    {
+        "thing", "things", "nothing", "something", "everything", "anything",
+        "morning", "evening", "spring", "ring", "king", "wing", "string", "ceiling",
+        "meaning", "feeling", "understanding", "reasoning", "training", "learning",
+        "writing", "reading", "hearing", "finding", "funding", "building", "setting",
+        "meeting", "standing", "bearing", "framing", "planning", "warning",
+        "lighting", "timing", "scaling", "sampling", "decoding", "encoding",
+        "modeling", "testing", "teaching", "during", "interesting", "surprising",
+        "striking", "underlying", "ongoing", "lasting", "enduring", "existing",
+        "remaining", "following", "preceding", "corresponding", "resulting",
+        "emerging", "growing", "mounting", "increasing", "decreasing", "varying",
+        "differing", "opposing",
+    }
+)
+
 _ECHO_STOPWORDS = frozenset(
     {
         "the", "a", "an", "of", "in", "to", "and", "or", "for", "on", "with", "by",
@@ -400,6 +497,118 @@ def _extract_uncommon_verbs(text: str) -> set[str]:
     return found
 
 
+def _has_main_verb_before_subordinator(clause_text: str) -> bool:
+    """Return True if a finite main-clause verb appears before any subordinator."""
+    words = re.findall(r"[A-Za-z]+", clause_text.lower())
+    for w in words:
+        if w in _SYNTAX_OPENER_SUBORDINATORS:
+            return False
+        if w in _SYNTAX_OPENER_MAIN_VERBS:
+            return True
+    return False
+
+
+def _detect_syntax_opener_participle(sent_text: str) -> Optional[str]:
+    """Detect sentence-opening participial modifier clauses followed by a comma."""
+    stripped = sent_text.strip()
+    m_ing = _SYNTAX_OPENER_ING_RE.match(stripped)
+    if m_ing:
+        opener = m_ing.group(1).lower()
+        pre_comma = m_ing.group(2)
+        after_comma = stripped[m_ing.end() :]
+        if (
+            opener not in _SYNTAX_OPENER_ING_EXCLUDED
+            and 1 <= count_words(pre_comma) <= 18
+            and not _SYNTAX_OPENER_PARENTHETICAL_RE.match(after_comma)
+            and not _has_main_verb_before_subordinator(pre_comma)
+        ):
+            return opener
+
+    m_past = _SYNTAX_OPENER_PAST_RE.match(stripped)
+    if m_past:
+        opener = m_past.group(1).lower()
+        pre_comma = f"{m_past.group(2)} {m_past.group(3)}"
+        after_comma = stripped[m_past.end() :]
+        if (
+            opener not in _SYNTAX_OPENER_PAST_EXCLUDED
+            and 1 <= count_words(pre_comma) <= 18
+            and not _SYNTAX_OPENER_PARENTHETICAL_RE.match(after_comma)
+            and not _has_main_verb_before_subordinator(pre_comma)
+        ):
+            return opener
+
+    return None
+
+
+def _detect_syntax_with_participle(sent_text: str) -> List[str]:
+    """Detect mid-sentence `, with <short NP> <V-ing>` participial clauses."""
+    hits: List[str] = []
+    for m in _SYNTAX_WITH_PARTICIPLE_RE.finditer(sent_text):
+        np_text = m.group(1).strip()
+        verb = m.group(2).lower()
+        if verb in _SYNTAX_WITH_ING_EXCLUDED:
+            continue
+        np_words = [w.lower() for w in re.findall(r"[A-Za-z0-9'’-]+", np_text)]
+        if not np_words:
+            continue
+        if np_words[-1] in _SYNTAX_WITH_NP_BAD_END:
+            continue
+        if any(w in _SYNTAX_WITH_NP_CLAUSE_WORDS for w in np_words):
+            continue
+        hits.append(f"with {np_text.lower()} {verb}")
+    return hits
+
+
+def _looks_like_citation_clause(clause: str) -> bool:
+    """Return True if a semicolon segment looks like a bibliographic citation entry."""
+    s = clause.strip()
+    if not s:
+        return True
+    if re.search(r"\bet\s+al\.\s*,?\s*(?:19|20)\d{2}\b", s, re.IGNORECASE):
+        return True
+    if re.search(r"^(?:see|cf\.|e\.g\.|i\.e\.)\s+", s, re.IGNORECASE) and re.search(r"\b(?:19|20)\d{2}[a-z]?\b", s):
+        return True
+    if re.search(r"\bp{1,2}\.\s*\d+", s) and re.search(r"\b(?:19|20)\d{2}[a-z]?\b", s) and count_words(s) <= 8:
+        return True
+    return False
+
+
+def _is_balanced_semicolon_sentence(sent_text: str) -> bool:
+    """Return True if a sentence uses a top-level semicolon splitting two balanced main clauses."""
+    top_semis: List[int] = []
+    paren_depth = 0
+    bracket_depth = 0
+    for idx, ch in enumerate(sent_text):
+        if ch == "(":
+            paren_depth += 1
+        elif ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+        elif ch == "[":
+            bracket_depth += 1
+        elif ch == "]" and bracket_depth > 0:
+            bracket_depth -= 1
+        elif ch == ";" and paren_depth == 0 and bracket_depth == 0:
+            top_semis.append(idx)
+
+    # Exactly one top-level semicolon distinguishes binary antithesis from 3+ item semicolon lists
+    if len(top_semis) != 1:
+        return False
+
+    semi_pos = top_semis[0]
+    left = sent_text[:semi_pos].strip()
+    right = sent_text[semi_pos + 1 :].strip()
+    if _looks_like_citation_clause(left) or _looks_like_citation_clause(right):
+        return False
+
+    left_wc = count_words(left)
+    right_wc = count_words(right)
+    if left_wc < 4 or right_wc < 4:
+        return False
+
+    ratio = left_wc / right_wc
+    return 0.55 <= ratio <= 1.8
+
+
 def detect_lexical_tells(text: str, prev_text: Optional[str] = None) -> List[str]:
     """Return lightweight deterministic AI lexical-tell tags for a paragraph.
 
@@ -416,7 +625,7 @@ def detect_lexical_tells(text: str, prev_text: Optional[str] = None) -> List[str
         if pat.search(text):
             add(label)
 
-    # 2. Formulaic summary openers & formal transition opening overuse
+    # 2. Formulaic summary openers, formal transition overuse, & RoBERTa-sensitive LLM syntax tells
     sents = split_sentences(text)
     transition_openers: List[str] = []
     for s_idx, s in enumerate(sents):
@@ -429,13 +638,31 @@ def detect_lexical_tells(text: str, prev_text: Optional[str] = None) -> List[str
             transition_openers.append(word)
             if s_idx == 0:
                 add(f"transition_opener:{word},")
+
+        # 2b. Sentence-opening participial modifier clause
+        opener_part = _detect_syntax_opener_participle(s.text)
+        if opener_part:
+            add(f"syntax_opener_participle:{opener_part}")
+
+        # 2c. Mid-sentence `, with <short NP> <V-ing>` participial clause
+        for with_hit in _detect_syntax_with_participle(s.text):
+            add(f"syntax_with_participle:{with_hit}")
+
+        # 2d. Balanced two-clause semicolon antithesis
+        if _is_balanced_semicolon_sentence(s.text):
+            add("syntax_balanced_semicolon")
+
     if len(transition_openers) >= 2:
         add(f"transition_overuse:{len(transition_openers)}x")
 
-    # 3. Trailing -ing participle padding patterns
+    # 3. Trailing -ing participle padding patterns & advanced wrap-up participles
     for m_pad in _PARTICIPLE_PADDING_RE.finditer(text):
         phrase = re.sub(r"\s+", " ", m_pad.group(1).strip().lower())
         add(f"participle_padding:{phrase}")
+
+    for m_trail in _SYNTAX_TRAILING_PARTICIPLE_RE.finditer(text):
+        verb = m_trail.group(1).strip().lower()
+        add(f"syntax_trailing_participle:{verb}")
 
     # 4. Duplicate uncommon main verbs across adjacent paragraphs
     if prev_text and prev_text.strip():
@@ -1406,16 +1633,7 @@ class RoBERTaClassifierEngine:
 
         doc_prob = self.score_text_ai_prob(text)
         doc_verdict = "REJECT_AI" if (doc_prob >= self.threshold or bool(flagged_paras)) else "PASS"
-        mlx_pass = mlx_overall_verdict == "PASS"
-        cls_pass = doc_verdict == "PASS"
-        if mlx_pass and cls_pass:
-            agreement = "both_pass"
-        elif mlx_pass and not cls_pass:
-            agreement = "mlx_only_pass"
-        elif not mlx_pass and cls_pass:
-            agreement = "classifier_only_pass"
-        else:
-            agreement = "both_reject"
+        agreement = _cross_check_agreement(mlx_overall_verdict, doc_verdict)
 
         return {
             "classifier_model": self.model_id,
@@ -1431,6 +1649,86 @@ class RoBERTaClassifierEngine:
         }
 
 
+def _classifier_verdict(ai_prob: float, threshold: float = DEFAULT_CLASSIFIER_THRESHOLD) -> str:
+    return "REJECT_AI" if float(ai_prob) >= float(threshold) else "PASS"
+
+
+def _cross_check_agreement(mlx_verdict: str, classifier_verdict: str) -> str:
+    mlx_pass = mlx_verdict == "PASS"
+    cls_pass = classifier_verdict == "PASS"
+    if mlx_pass and cls_pass:
+        return "both_pass"
+    if mlx_pass and not cls_pass:
+        return "mlx_only_pass"
+    if not mlx_pass and cls_pass:
+        return "classifier_only_pass"
+    return "both_reject"
+
+
+def _compute_candidate_cooled(
+    *,
+    orig_verdict: str,
+    cand_verdict: str,
+    d_risk: float,
+    d_ppl: Optional[float],
+    d_top10: float,
+    d_bino: Optional[float],
+    orig_cls_verdict: Optional[str] = None,
+    cand_cls_verdict: Optional[str] = None,
+    d_cls_prob: Optional[float] = None,
+) -> bool:
+    """Return True if candidate measurably cooled relative to original without regressing."""
+    verdict_improved = (
+        (cand_verdict == "PASS" and orig_verdict != "PASS")
+        or (cand_verdict == "REJECT_AI" and orig_verdict == "REJECT_GIBBERISH")
+    )
+    verdict_regressed = orig_verdict == "PASS" and cand_verdict != "PASS"
+    mlx_cooled = (
+        cand_verdict != "REJECT_GIBBERISH"
+        and not verdict_regressed
+        and (
+            verdict_improved
+            or (
+                d_risk <= 0.0
+                and (
+                    d_risk < -2.0
+                    or (d_ppl is not None and d_ppl > 3.0 and d_top10 < -1.5)
+                    or (d_bino is not None and d_bino > 0.03)
+                )
+            )
+        )
+    )
+    if orig_cls_verdict is not None and cand_cls_verdict is not None and d_cls_prob is not None:
+        cls_regressed = orig_verdict != "REJECT_GIBBERISH" and (
+            (orig_cls_verdict == "PASS" and cand_cls_verdict != "PASS")
+            or (cand_cls_verdict != "PASS" and d_cls_prob > 0.05)
+        )
+        cls_flipped_pass = orig_cls_verdict == "REJECT_AI" and cand_cls_verdict == "PASS"
+        cls_cooled = (
+            cand_verdict != "REJECT_GIBBERISH"
+            and not verdict_regressed
+            and ((cand_verdict == "PASS" and d_risk <= 5.0) or d_risk <= 0.0)
+            and (d_cls_prob <= -0.10 or cls_flipped_pass)
+        )
+        return (not cls_regressed) and (mlx_cooled or cls_cooled)
+    return mlx_cooled
+
+
+def _select_recommended_candidate(
+    ranking: Sequence[Dict[str, Any]],
+) -> Tuple[Optional[str], Optional[str], bool]:
+    """Return (recommended_candidate, recommended_verdict, cooled) enforcing the strict non-cooling invariant."""
+    best = ranking[0] if ranking else None
+    has_cooled_winner = (
+        best is not None
+        and best["overall_verdict"] != "REJECT_GIBBERISH"
+        and bool(best.get("cooled"))
+    )
+    if not has_cooled_winner or best is None:
+        return None, None, False
+    return best["path"], best["overall_verdict"], True
+
+
 def read_input_text(path_str: str) -> str:
     if path_str == "-":
         return sys.stdin.read()
@@ -1443,34 +1741,67 @@ def read_input_text(path_str: str) -> str:
 def _rank_key(
     entry: Dict[str, Any],
     thresholds: Optional[Dict[str, float]] = None,
-) -> Tuple[int, int, int, float, float, float]:
+) -> Tuple[float, ...]:
     """
-    Sorting key for candidate selection (lower tuple = better candidate):
+    Sorting key for candidate selection (lower tuple = better candidate).
+
+    Standard MLX-only mode:
       1) Non-gibberish first (0) vs REJECT_GIBBERISH (1)
       2) PASS (0) vs REJECT_AI / SKIP (1)
       3) Cooled (0) vs non-cooling (1) so a cooling candidate is never shadowed
       4) Sweet-spot over-cooking penalty (ONLY among PASS candidates):
-         Once a candidate clears the AI gate (`PASS`), prefer natural human PPL
-         (<= `sweet_spot_ppl_max`, default 28.0) over over-cooked PPL 40+ prose.
-         Non-PASS candidates get 0.0 here so they rank strictly by lowest risk.
+         Prefer natural human PPL (<= `sweet_spot_ppl_max`, default 28.0) over over-cooked prose.
       5) Lower ai_risk_score (continuous risk combining Binoculars + GLTR + PPL + burstiness)
       6) Higher binoculars_score (so negated)
+
+    Cross-check mode (when `classifier_ai_prob` is present on `entry`):
+      1) Non-gibberish first (0) vs REJECT_GIBBERISH (1)
+      2) `both_pass` (0) < MLX `PASS` only (1) < non-PASS (2)
+      3) Cooled (0) vs non-cooling (1)
+      4) Lower combined score `ai_risk + 50 * classifier_ai_prob + 15 * overcook_penalty`
+         (prioritizes lower classifier_ai_prob while penalizing over-cooked `both_pass` prose)
+      5) Sweet-spot over-cooking penalty among `both_pass` candidates
+      6) Lower MLX ai_risk_score
+      7) Higher binoculars_score (so negated)
     """
     v = entry["overall_verdict"]
     is_gib = 1 if v == "REJECT_GIBBERISH" else 0
-    not_pass = 0 if v == "PASS" else 1
     not_cooled = 0 if entry.get("cooled") else 1
     risk = float(entry["document"]["ai_risk_score"])
     ppl = entry["document"].get("ppl")
     sweet_max = float(
         (thresholds or DEFAULT_THRESHOLDS).get("sweet_spot_ppl_max", DEFAULT_THRESHOLDS["sweet_spot_ppl_max"])
     )
+    bino = entry["document"]["binoculars_score"]
+    neg_bino = -float(bino) if bino is not None else -float(ppl or 0.0)
+
+    cls_prob = entry.get("classifier_ai_prob")
+    if cls_prob is not None:
+        agreement = entry.get("agreement")
+        if agreement is None:
+            cls_verdict = entry.get("classifier_verdict")
+            if cls_verdict is None:
+                cls_verdict = _classifier_verdict(float(cls_prob))
+            agreement = _cross_check_agreement(v, cls_verdict)
+        if agreement == "both_pass":
+            pass_tier = 0
+        elif v == "PASS":
+            pass_tier = 1
+        else:
+            pass_tier = 2
+
+        if pass_tier == 0 and ppl is not None and ppl > sweet_max:
+            overcook_penalty = round((float(ppl) - sweet_max) / 10.0, 3)
+        else:
+            overcook_penalty = 0.0
+        combined_score = round(risk + 50.0 * float(cls_prob) + 15.0 * overcook_penalty, 3)
+        return (is_gib, pass_tier, not_cooled, combined_score, overcook_penalty, risk, neg_bino)
+
+    not_pass = 0 if v == "PASS" else 1
     if not_pass == 0 and ppl is not None and ppl > sweet_max:
         overcook_penalty = round((float(ppl) - sweet_max) / 10.0, 3)
     else:
         overcook_penalty = 0.0
-    bino = entry["document"]["binoculars_score"]
-    neg_bino = -float(bino) if bino is not None else -float(ppl or 0.0)
     return (is_gib, not_pass, not_cooled, overcook_penalty, risk, neg_bino)
 
 
@@ -1577,6 +1908,12 @@ def format_compare_human(result: Dict[str, Any]) -> str:
     )
     if result.get("stylometric_distance"):
         lines.append(f"Stylometric distance ({result['stylometric_distance']['summary']})")
+    if result.get("cross_check_meta"):
+        ccm = result["cross_check_meta"]
+        lines.append(
+            f"Cross-Check [{ccm['classifier_model']} on {ccm['device']}]: "
+            f"thresh={ccm['threshold']} load={ccm['load_seconds']}s score={ccm['scoring_seconds']}s"
+        )
     ctx = result.get("context") or {}
     if ctx.get("mode") == "doc_paragraph":
         lines.append(
@@ -1589,11 +1926,16 @@ def format_compare_human(result: Dict[str, Any]) -> str:
         )
     orig = result["original"]
     od = orig["document"]
+    orig_cc_str = (
+        f" | cls_ai={orig['classifier_ai_prob']:.4f} ({orig['classifier_verdict']}, {orig['agreement']})"
+        if orig.get("classifier_ai_prob") is not None
+        else ""
+    )
     lines.append(
         f"ORIGINAL ({orig['path']}): {orig['overall_verdict']} | "
         f"risk={od['ai_risk_score']} bino={od['binoculars_score']} ppl={od['ppl']} "
         f"top10={od['top10_pct']}% >1k={od['rank1000plus_pct']}% "
-        f"nll_std={od['sentence_nll_std']} ppl_std={od['sentence_ppl_std']}"
+        f"nll_std={od['sentence_nll_std']} ppl_std={od['sentence_ppl_std']}{orig_cc_str}"
     )
     lines.append("")
     lines.append("Ranked Candidates (best -> worst):")
@@ -1605,12 +1947,17 @@ def format_compare_human(result: Dict[str, Any]) -> str:
             if (rank_i == 1 and result["recommended_candidate"] == c["path"])
             else ""
         )
+        cc_str = (
+            f" cls_ai={c['classifier_ai_prob']:.4f} (dCls={c['delta_classifier_ai_prob']:+.4f}, {c['agreement']})"
+            if c.get("classifier_ai_prob") is not None
+            else ""
+        )
         lines.append(
             f"  #{rank_i} {c['path']}: {c['overall_verdict']:<16} risk={cd['ai_risk_score']:5.1f} "
             f"(dRisk={d['ai_risk_score']:+5.1f}) bino={str(cd['binoculars_score']):>6} "
             f"(dBino={str(d['binoculars_score']):>7}) ppl={cd['ppl']:5.1f} "
             f"top10={cd['top10_pct']:5.1f}% >1k={cd['rank1000plus_pct']:4.1f}% "
-            f"ppl_std={cd['sentence_ppl_std']:5.1f}{star}"
+            f"ppl_std={cd['sentence_ppl_std']:5.1f}{cc_str}{star}"
         )
         if c["document"]["reasons"]:
             lines.append(f"       reasons: {'; '.join(c['document']['reasons'])}")
@@ -1767,6 +2114,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "matching full-doc chunk overlap for O(1) runtime on long theses)."
         ),
     )
+    p_cmp.add_argument(
+        "--cross-check",
+        action="store_true",
+        help=(
+            f"Also run an independent RoBERTa/DeBERTa AI classifier ({DEFAULT_CLASSIFIER_MODEL}) "
+            "loaded once per `compare` call for joint MLX + classifier candidate voting."
+        ),
+    )
+    p_cmp.add_argument(
+        "--classifier-model",
+        type=str,
+        default=DEFAULT_CLASSIFIER_MODEL,
+        help=f"HuggingFace sequence-classification model for --cross-check (default: {DEFAULT_CLASSIFIER_MODEL}).",
+    )
+    p_cmp.add_argument(
+        "--classifier-threshold",
+        type=float,
+        default=DEFAULT_CLASSIFIER_THRESHOLD,
+        help=f"AI probability threshold for --cross-check classifier (default: {DEFAULT_CLASSIFIER_THRESHOLD}).",
+    )
     add_common_flags(p_cmp)
 
     return parser
@@ -1915,6 +2282,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             context_info["prefix_tokens"] = 0
             context_info["trimmed"] = False
 
+        cls_engine: Optional[RoBERTaClassifierEngine] = None
+        cls_scoring_seconds = 0.0
+        orig_cls_prob: Optional[float] = None
+        orig_cls_verdict: Optional[str] = None
+        orig_agreement: Optional[str] = None
+        if args.cross_check:
+            cls_engine = RoBERTaClassifierEngine(
+                model_id=args.classifier_model,
+                threshold=args.classifier_threshold,
+            )
+
         orig_rep = engine.analyze_text(
             orig_text,
             thresholds=thresholds,
@@ -1923,6 +2301,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             prefix_text=prefix_text,
         )
         orig_doc = orig_rep["document"]
+
+        if cls_engine is not None:
+            cls_t0 = time.perf_counter()
+            orig_cls_prob = cls_engine.score_text_ai_prob(orig_text)
+            cls_scoring_seconds += time.perf_counter() - cls_t0
+            orig_cls_verdict = _classifier_verdict(orig_cls_prob, cls_engine.threshold)
+            orig_agreement = _cross_check_agreement(orig_rep["overall_verdict"], orig_cls_verdict)
 
         candidates_out: List[Dict[str, Any]] = []
         candidate_texts: Dict[str, str] = {}
@@ -1963,61 +2348,59 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 else None
             )
 
-            verdict_improved = (
-                (c_rep["overall_verdict"] == "PASS" and orig_rep["overall_verdict"] != "PASS")
-                or (c_rep["overall_verdict"] == "REJECT_AI" and orig_rep["overall_verdict"] == "REJECT_GIBBERISH")
-            )
-            verdict_regressed = (
-                orig_rep["overall_verdict"] == "PASS" and c_rep["overall_verdict"] != "PASS"
-            )
-            # Measurably cooled: non-gibberish, no verdict regression, AND (verdict improved OR
-            # (ai_risk did not worsen AND at least one cooling metric improved meaningfully)).
-            cooled = (
-                c_rep["overall_verdict"] != "REJECT_GIBBERISH"
-                and not verdict_regressed
-                and (
-                    verdict_improved
-                    or (
-                        d_risk <= 0.0
-                        and (
-                            d_risk < -2.0
-                            or (d_ppl is not None and d_ppl > 3.0 and d_top10 < -1.5)
-                            or (d_bino is not None and d_bino > 0.03)
-                        )
-                    )
-                )
+            c_cls_fields: Dict[str, Any] = {}
+            c_cls_verdict: Optional[str] = None
+            d_cls_prob: Optional[float] = None
+            if cls_engine is not None and orig_cls_prob is not None and orig_cls_verdict is not None:
+                cls_t0 = time.perf_counter()
+                c_cls_prob = cls_engine.score_text_ai_prob(c_text)
+                cls_scoring_seconds += time.perf_counter() - cls_t0
+                c_cls_verdict = _classifier_verdict(c_cls_prob, cls_engine.threshold)
+                c_agreement = _cross_check_agreement(c_rep["overall_verdict"], c_cls_verdict)
+                d_cls_prob = round(c_cls_prob - orig_cls_prob, 4)
+                c_cls_fields = {
+                    "classifier_ai_prob": c_cls_prob,
+                    "classifier_verdict": c_cls_verdict,
+                    "agreement": c_agreement,
+                    "delta_classifier_ai_prob": d_cls_prob,
+                }
+
+            cooled = _compute_candidate_cooled(
+                orig_verdict=orig_rep["overall_verdict"],
+                cand_verdict=c_rep["overall_verdict"],
+                d_risk=d_risk,
+                d_ppl=d_ppl,
+                d_top10=d_top10,
+                d_bino=d_bino,
+                orig_cls_verdict=orig_cls_verdict,
+                cand_cls_verdict=c_cls_verdict,
+                d_cls_prob=d_cls_prob,
             )
 
-            candidates_out.append(
-                {
-                    "path": cand_path,
-                    "overall_verdict": c_rep["overall_verdict"],
-                    "needs_rewrite": c_rep["needs_rewrite"],
-                    "hot_paragraphs": c_rep["hot_paragraphs"],
-                    "cooled": cooled,
-                    "delta_vs_orig": {
-                        "ai_risk_score": d_risk,
-                        "binoculars_score": d_bino,
-                        "ppl": d_ppl,
-                        "top10_pct": d_top10,
-                        "sentence_nll_std": d_nll_std,
-                        "sentence_ppl_std": d_ppl_std,
-                    },
-                    "document": c_doc,
-                    "paragraphs": c_rep["paragraphs"],
-                }
-            )
+            cand_entry: Dict[str, Any] = {
+                "path": cand_path,
+                "overall_verdict": c_rep["overall_verdict"],
+                "needs_rewrite": c_rep["needs_rewrite"],
+                "hot_paragraphs": c_rep["hot_paragraphs"],
+                "cooled": cooled,
+                **c_cls_fields,
+                "delta_vs_orig": {
+                    "ai_risk_score": d_risk,
+                    "binoculars_score": d_bino,
+                    "ppl": d_ppl,
+                    "top10_pct": d_top10,
+                    "sentence_nll_std": d_nll_std,
+                    "sentence_ppl_std": d_ppl_std,
+                },
+                "document": c_doc,
+                "paragraphs": c_rep["paragraphs"],
+            }
+            candidates_out.append(cand_entry)
 
         ranking = sorted(candidates_out, key=lambda e: _rank_key(e, thresholds=thresholds))
         best = ranking[0] if ranking else None
-        has_cooled_winner = (
-            best is not None
-            and best["overall_verdict"] != "REJECT_GIBBERISH"
-            and bool(best["cooled"])
-        )
-        recommended = best["path"] if has_cooled_winner else None
-        recommended_verdict = best["overall_verdict"] if has_cooled_winner else None
-        top_cooled = bool(has_cooled_winner)
+        recommended, recommended_verdict, top_cooled = _select_recommended_candidate(ranking)
+        has_cooled_winner = top_cooled
 
         if sample_baseline is not None:
             if has_cooled_winner and best is not None:
@@ -2034,6 +2417,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             stylometric_distance = None
 
+        orig_entry: Dict[str, Any] = {
+            "path": orig_label,
+            "overall_verdict": orig_rep["overall_verdict"],
+            "needs_rewrite": orig_rep["needs_rewrite"],
+            "hot_paragraphs": orig_rep["hot_paragraphs"],
+            "document": orig_doc,
+            "paragraphs": orig_rep["paragraphs"],
+        }
+        cross_check_meta: Optional[Dict[str, Any]] = None
+        if cls_engine is not None and orig_cls_prob is not None and orig_cls_verdict is not None:
+            orig_entry["classifier_ai_prob"] = orig_cls_prob
+            orig_entry["classifier_verdict"] = orig_cls_verdict
+            orig_entry["agreement"] = orig_agreement
+            orig_entry["delta_classifier_ai_prob"] = 0.0
+            cross_check_meta = {
+                "classifier_model": cls_engine.model_id,
+                "device": cls_engine.device,
+                "threshold": cls_engine.threshold,
+                "load_seconds": cls_engine.load_seconds,
+                "scoring_seconds": round(cls_scoring_seconds, 3),
+            }
+
         result = {
             "models": {
                 "preset": engine.preset,
@@ -2048,15 +2453,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "thresholds": thresholds,
             "sample_baseline": sample_baseline,
             "stylometric_distance": stylometric_distance,
+            "cross_check_meta": cross_check_meta,
             "context": context_info,
-            "original": {
-                "path": orig_label,
-                "overall_verdict": orig_rep["overall_verdict"],
-                "needs_rewrite": orig_rep["needs_rewrite"],
-                "hot_paragraphs": orig_rep["hot_paragraphs"],
-                "document": orig_doc,
-                "paragraphs": orig_rep["paragraphs"],
-            },
+            "original": orig_entry,
             "ranking": ranking,
             "recommended_candidate": recommended,
             "recommended_verdict": recommended_verdict,

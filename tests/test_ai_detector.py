@@ -85,6 +85,49 @@ def test_detect_lexical_tells_and_pair_noun_regression():
     assert "duplicate_adjacent_verb:anchor" in tells_verb
 
 
+def test_detect_syntax_tells_positive_ai_patterns():
+    p1 = (
+        "Spanning 700 verses of Hindu scripture, the Bhagavad Gita stages a dialogue between "
+        "Arjuna and Krishna. Overwhelmed at the prospect of fighting his own relatives, Arjuna "
+        "questions whether warfare can be righteous. Drawing on that analysis, commentators "
+        "examine duty closely, insisting that individuals meet their prescribed roles."
+    )
+    tells_1 = det.detect_lexical_tells(p1)
+    assert "syntax_opener_participle:spanning" in tells_1
+    assert "syntax_opener_participle:overwhelmed" in tells_1
+    assert "syntax_opener_participle:drawing" in tells_1
+    assert "syntax_trailing_participle:insisting" in tells_1
+
+    p2 = (
+        "Faced with mounting doubts, the prince turns to his charioteer, with Krishna explaining "
+        "that the battle is spiritual too. Grounded in self-control, the discipline narrows desire, "
+        "with Arjuna embodying the tension between emotion and intellect, placing detachment at the "
+        "center of action. Ego-driven desires pull one way; the pursuit of self-realization pulls the other."
+    )
+    tells_2 = det.detect_lexical_tells(p2)
+    assert "syntax_opener_participle:faced" in tells_2
+    assert "syntax_opener_participle:grounded" in tells_2
+    assert "syntax_with_participle:with krishna explaining" in tells_2
+    assert "syntax_with_participle:with arjuna embodying" in tells_2
+    assert "syntax_trailing_participle:placing" in tells_2
+    assert "syntax_balanced_semicolon" in tells_2
+
+
+def test_detect_syntax_tells_negative_plain_svo_and_citations():
+    plain_academic = (
+        "Fighting for justice is difficult when personal loyalties conflict with public duties. "
+        "Sampling from the tail produces degenerate text, which degrades fluency in longer passages. "
+        "During the trial, participants completed three tasks (Lewis 1981; Ahmed 2014). "
+        "Indeed, earlier work documents the same pattern (Fan et al., 2018; Holtzman et al., 2018). "
+        "The system runs cleanly, with a growing body of evidence and with the training stability intact. "
+        "Their workflow covers planning, creating, and testing new modules. "
+        "The committee reviewed all twelve proposals from the regional offices before voting; none passed."
+    )
+    tells = det.detect_lexical_tells(plain_academic)
+    syntax_tells = [t for t in tells if t.startswith("syntax_")]
+    assert syntax_tells == [], f"Unexpected syntax false positives: {syntax_tells}"
+
+
 def test_compute_echo_overlap():
     p1 = (
         "We introduce a gradient penalty for 2D datasets to improve training stability "
@@ -176,6 +219,201 @@ def test_rank_key_sweet_spot_prefers_natural_pass_over_overcooked_pass():
     ]
 
 
+def test_rank_key_cross_check_voting_and_non_cooling_invariant():
+    thresholds = dict(det.DEFAULT_THRESHOLDS)  # sweet_spot_ppl_max = 28.0
+
+    cand_both_natural = {
+        "path": "both_natural.txt",
+        "overall_verdict": "PASS",
+        "cooled": True,
+        "classifier_ai_prob": 0.12,
+        "classifier_verdict": "PASS",
+        "agreement": "both_pass",
+        "delta_classifier_ai_prob": -0.84,
+        "document": {"ai_risk_score": 14.0, "ppl": 21.5, "binoculars_score": 1.04},
+    }
+    cand_both_overcooked = {
+        "path": "both_overcooked.txt",
+        "overall_verdict": "PASS",
+        "cooled": True,
+        "classifier_ai_prob": 0.08,
+        "classifier_verdict": "PASS",
+        "agreement": "both_pass",
+        "delta_classifier_ai_prob": -0.88,
+        "document": {"ai_risk_score": 2.0, "ppl": 46.0, "binoculars_score": 1.15},
+    }
+    cand_mlx_only_lower = {
+        "path": "mlx_only_lower.txt",
+        "overall_verdict": "PASS",
+        "cooled": True,
+        "classifier_ai_prob": 0.62,
+        "classifier_verdict": "REJECT_AI",
+        "agreement": "mlx_only_pass",
+        "delta_classifier_ai_prob": -0.34,
+        "document": {"ai_risk_score": 8.0, "ppl": 24.0, "binoculars_score": 1.08},
+    }
+    cand_mlx_only_higher = {
+        "path": "mlx_only_higher.txt",
+        "overall_verdict": "PASS",
+        "cooled": True,
+        "classifier_ai_prob": 0.96,
+        "classifier_verdict": "REJECT_AI",
+        "agreement": "mlx_only_pass",
+        "delta_classifier_ai_prob": 0.0,
+        "document": {"ai_risk_score": 6.0, "ppl": 25.0, "binoculars_score": 1.09},
+    }
+    cand_cls_only = {
+        "path": "cls_only.txt",
+        "overall_verdict": "REJECT_AI",
+        "cooled": True,
+        "classifier_ai_prob": 0.18,
+        "classifier_verdict": "PASS",
+        "agreement": "classifier_only_pass",
+        "delta_classifier_ai_prob": -0.78,
+        "document": {"ai_risk_score": 48.0, "ppl": 9.4, "binoculars_score": 0.88},
+    }
+    cand_both_reject = {
+        "path": "both_reject.txt",
+        "overall_verdict": "REJECT_AI",
+        "cooled": False,
+        "classifier_ai_prob": 0.94,
+        "classifier_verdict": "REJECT_AI",
+        "agreement": "both_reject",
+        "delta_classifier_ai_prob": -0.02,
+        "document": {"ai_risk_score": 52.0, "ppl": 8.8, "binoculars_score": 0.85},
+    }
+    cand_gib = {
+        "path": "gibberish.txt",
+        "overall_verdict": "REJECT_GIBBERISH",
+        "cooled": False,
+        "classifier_ai_prob": 0.02,
+        "classifier_verdict": "PASS",
+        "agreement": "classifier_only_pass",
+        "delta_classifier_ai_prob": -0.94,
+        "document": {"ai_risk_score": 100.0, "ppl": 165.0, "binoculars_score": 1.40},
+    }
+
+    ranked = sorted(
+        [
+            cand_gib,
+            cand_both_reject,
+            cand_cls_only,
+            cand_mlx_only_higher,
+            cand_mlx_only_lower,
+            cand_both_overcooked,
+            cand_both_natural,
+        ],
+        key=lambda e: det._rank_key(e, thresholds=thresholds),
+    )
+    assert [c["path"] for c in ranked] == [
+        "both_natural.txt",
+        "both_overcooked.txt",
+        "mlx_only_lower.txt",
+        "mlx_only_higher.txt",
+        "cls_only.txt",
+        "both_reject.txt",
+        "gibberish.txt",
+    ]
+
+    # Cooling rules under cross-check: MLX stays PASS (d_risk <= +5.0) + RoBERTa drops >= 0.10 or flips PASS
+    assert det._compute_candidate_cooled(
+        orig_verdict="PASS",
+        cand_verdict="PASS",
+        d_risk=3.5,
+        d_ppl=-1.0,
+        d_top10=1.0,
+        d_bino=-0.01,
+        orig_cls_verdict="REJECT_AI",
+        cand_cls_verdict="PASS",
+        d_cls_prob=-0.45,
+    ) is True
+    assert det._compute_candidate_cooled(
+        orig_verdict="PASS",
+        cand_verdict="PASS",
+        d_risk=4.0,
+        d_ppl=0.0,
+        d_top10=0.0,
+        d_bino=0.0,
+        orig_cls_verdict="REJECT_AI",
+        cand_cls_verdict="REJECT_AI",
+        d_cls_prob=-0.12,
+    ) is True
+    # Exceeding d_risk > +5.0 must NOT count as cooled
+    assert det._compute_candidate_cooled(
+        orig_verdict="PASS",
+        cand_verdict="PASS",
+        d_risk=6.5,
+        d_ppl=-2.0,
+        d_top10=2.0,
+        d_bino=-0.02,
+        orig_cls_verdict="REJECT_AI",
+        cand_cls_verdict="PASS",
+        d_cls_prob=-0.60,
+    ) is False
+    # Regressing from both_pass to mlx_only_pass must NOT count as cooled
+    assert det._compute_candidate_cooled(
+        orig_verdict="PASS",
+        cand_verdict="PASS",
+        d_risk=-5.0,
+        d_ppl=4.0,
+        d_top10=-2.0,
+        d_bino=0.05,
+        orig_cls_verdict="PASS",
+        cand_cls_verdict="REJECT_AI",
+        d_cls_prob=0.55,
+    ) is False
+    # Regression: material RoBERTa regression (d_cls > +0.05 while still REJECT_AI)
+    # must NOT count as cooled even if MLX metrics cooled slightly (mlx_only_pass -> worse mlx_only_pass)
+    assert det._compute_candidate_cooled(
+        orig_verdict="PASS",
+        cand_verdict="PASS",
+        d_risk=-1.4,
+        d_ppl=5.0,
+        d_top10=-2.5,
+        d_bino=0.04,
+        orig_cls_verdict="REJECT_AI",
+        cand_cls_verdict="REJECT_AI",
+        d_cls_prob=0.4590,
+    ) is False
+    # Tiny RoBERTa jitter (<= +0.05) when MLX flips REJECT_AI -> PASS is still allowed to cool
+    assert det._compute_candidate_cooled(
+        orig_verdict="REJECT_AI",
+        cand_verdict="PASS",
+        d_risk=-45.0,
+        d_ppl=10.0,
+        d_top10=-8.0,
+        d_bino=0.14,
+        orig_cls_verdict="REJECT_AI",
+        cand_cls_verdict="REJECT_AI",
+        d_cls_prob=0.02,
+    ) is True
+    # Flipping classifier_only_pass -> mlx_only_pass (RoBERTa PASS -> REJECT_AI) must NOT cool
+    assert det._compute_candidate_cooled(
+        orig_verdict="REJECT_AI",
+        cand_verdict="PASS",
+        d_risk=-35.0,
+        d_ppl=8.0,
+        d_top10=-5.0,
+        d_bino=0.10,
+        orig_cls_verdict="PASS",
+        cand_cls_verdict="REJECT_AI",
+        d_cls_prob=0.40,
+    ) is False
+
+    # Strict non-cooling invariant: when no candidate cools, recommended_candidate and verdict MUST be None
+    non_cooling_rank = sorted(
+        [
+            {**cand_mlx_only_higher, "cooled": False},
+            cand_both_reject,
+        ],
+        key=lambda e: det._rank_key(e, thresholds=thresholds),
+    )
+    rec_path, rec_verdict, top_cooled = det._select_recommended_candidate(non_cooling_rank)
+    assert top_cooled is False
+    assert rec_path is None
+    assert rec_verdict is None
+
+
 def test_stylometric_distance_symmetry():
     doc_a = {"ppl": 15.0, "top10_pct": 76.0}
     style_a = {"sentence_len_mean": 24.0, "sentence_len_std": 8.0, "ttr": 0.52}
@@ -202,6 +440,17 @@ def test_cli_help_exits_zero():
     )
     assert proc.returncode == 0
     assert "score" in proc.stdout and "compare" in proc.stdout
+
+    proc_cmp = subprocess.run(
+        [sys.executable, str(DETECTOR_PATH), "compare", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_cmp.returncode == 0
+    assert "--cross-check" in proc_cmp.stdout
+    assert "--classifier-model" in proc_cmp.stdout
+    assert "--classifier-threshold" in proc_cmp.stdout
 
 
 # ---------------------------------------------------------------------------
@@ -304,3 +553,103 @@ def test_live_score_with_roberta_cross_check(tmp_path: Path):
     assert data["cross_check"]["agreement"] == "both_reject"
     assert data["cross_check"]["document_ai_prob"] >= 0.5
     assert len(data["cross_check"]["paragraphs"]) == 3
+
+
+@pytest.mark.mlx
+def test_live_compare_with_roberta_cross_check(tmp_path: Path):
+    """Verify `compare --cross-check --json` runs joint MLX + RoBERTa voting in one load."""
+    orig = tmp_path / "orig.txt"
+    orig.write_text(
+        "Moreover, the philosophical dialogue in the Bhagavad Gita explores the human condition, "
+        "particularly the nature of desire, attachment, and the search for ultimate truth. "
+        "Arjuna represents the human dilemma of being torn between emotions and intellect. "
+        "Krishna advises him to control his desires and surrender to the divine will, emphasizing "
+        "the importance of self-control and detachment. This discussion delves into the nature of "
+        "human existence, highlighting the eternal struggle between the ego-driven desires and "
+        "the pursuit of self-realization.",
+        encoding="utf-8",
+    )
+    cand_ai_ish = tmp_path / "cand_ai_ish.txt"
+    cand_ai_ish.write_text(
+        "Furthermore, the philosophical dialogue in the Bhagavad Gita examines the human condition, "
+        "especially desire, attachment, and the search for ultimate truth. Arjuna embodies the "
+        "human dilemma of being caught between emotion and intellect. Krishna counsels him to "
+        "master his desires and surrender to divine will, underscoring self-control and detachment.",
+        encoding="utf-8",
+    )
+    cand_plain = tmp_path / "cand_plain.txt"
+    cand_plain.write_text(
+        "The Gita also treats Arjuna's hesitation as a wider problem about human desire and "
+        "attachment. He cannot easily square his immediate feelings with what reason seems to ask "
+        "of him. Krishna's answer is blunt: curb appetite, give up the wish to steer events by ego "
+        "alone, and accept divine order. Self-knowledge, on this account, starts only after personal "
+        "cravings stop running the show.",
+        encoding="utf-8",
+    )
+
+    # 1. With --cross-check
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(DETECTOR_PATH),
+            "compare",
+            "--orig",
+            str(orig),
+            "--candidates",
+            str(cand_ai_ish),
+            str(cand_plain),
+            "--cross-check",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    data = json.loads(proc.stdout)
+    ccm = data["cross_check_meta"]
+    assert ccm is not None
+    assert set(ccm.keys()) == {"classifier_model", "device", "threshold", "load_seconds", "scoring_seconds"}
+    assert ccm["scoring_seconds"] < 5.0
+
+    orig_obj = data["original"]
+    for key in ("classifier_ai_prob", "classifier_verdict", "agreement", "delta_classifier_ai_prob"):
+        assert key in orig_obj
+    assert orig_obj["delta_classifier_ai_prob"] == 0.0
+    assert orig_obj["classifier_verdict"] == "REJECT_AI"
+
+    assert len(data["ranking"]) == 2
+    for entry in data["ranking"]:
+        for key in ("classifier_ai_prob", "classifier_verdict", "agreement", "delta_classifier_ai_prob"):
+            assert key in entry
+        assert entry["agreement"] in ("both_pass", "mlx_only_pass", "classifier_only_pass", "both_reject")
+
+    if data["cooled"]:
+        assert data["recommended_candidate"] == data["ranking"][0]["path"]
+        assert data["recommended_verdict"] == data["ranking"][0]["overall_verdict"]
+    else:
+        assert data["recommended_candidate"] is None
+        assert data["recommended_verdict"] is None
+
+    # Plain human-style rewrite should outrank the lightly paraphrased AI clone
+    assert data["ranking"][0]["path"] == str(cand_plain)
+
+    # 2. Backward compatibility check without --cross-check
+    proc_plain = subprocess.run(
+        [
+            sys.executable,
+            str(DETECTOR_PATH),
+            "compare",
+            "--orig",
+            str(orig),
+            "--candidates",
+            str(cand_plain),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    plain_data = json.loads(proc_plain.stdout)
+    assert plain_data["cross_check_meta"] is None
+    assert "classifier_ai_prob" not in plain_data["original"]
+    assert "classifier_ai_prob" not in plain_data["ranking"][0]
