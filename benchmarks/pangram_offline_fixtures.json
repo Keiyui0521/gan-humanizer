@@ -1,0 +1,152 @@
+{
+  "schema_version": "1.0",
+  "description": "Strictly synthetic, anonymized offline benchmark fixtures exercising v0.5.0 vs v0.6.0 (default & pangram profiles) and cross-section boundary risk without live API calls.",
+  "paragraphs": [
+    {
+      "id": "syn_ai_amber_01",
+      "label": 1,
+      "category": "amber_compressed_nominalized",
+      "text": "When municipal agencies plan transit electrification across a regional corridor, they have to consider transformer capacity alongside daily bus scheduling. This consideration often becomes decisive during winter operations because heating loads can reduce battery autonomy across long suburban routes. In many jurisdictions, capital planners are still evaluating whether staged substation upgrades would lower peak demand charges before purchasing additional vehicles.",
+      "span_metrics": {
+        "ppl": 25.0,
+        "rank1000plus_pct": 1.2,
+        "predictability_risk": 15.0
+      }
+    },
+    {
+      "id": "syn_ai_amber_02",
+      "label": 1,
+      "category": "amber_compressed_nominalized",
+      "text": "Although distributed storage teams can gather performance telemetry from every cluster node, the resulting dashboards do not always clarify why tail latency spikes during afternoon backups. Engineers may observe elevated queue utilization across multiple partitions without identifying the underlying compaction contention. Standardizing configuration baselines across heterogeneous deployments is therefore an important precondition for reliable verification.",
+      "span_metrics": {
+        "ppl": 25.0,
+        "rank1000plus_pct": 1.2,
+        "predictability_risk": 15.0
+      }
+    },
+    {
+      "id": "syn_ai_amber_03",
+      "label": 1,
+      "category": "amber_discourse_template",
+      "text": "When coastal cities review flood barriers, they have to compare immediate shoreline protection with wetland restoration over future storm cycles. This comparison can grow difficult whenever local budgets fluctuate after major storms. Clear engineering benchmarks help regional planners weigh upkeep costs against projected sea-level trends.",
+      "span_metrics": {
+        "ppl": 25.0,
+        "rank1000plus_pct": 1.2,
+        "predictability_risk": 15.0
+      }
+    },
+    {
+      "id": "syn_ai_amber_04",
+      "label": 1,
+      "category": "amber_moderate_nom_no_fp",
+      "text": "When researchers adjust nitrogen applications across these grassland plots, they often observe that soil microbes respond more slowly than simple moisture tests might show. This response can depend on balanced organic matter rather than heavy mineral supplements. Even when summer rainfall drops, those pastures still maintain steady carbon retention across the upper root zone.",
+      "span_metrics": {
+        "ppl": 25.0,
+        "rank1000plus_pct": 1.2,
+        "predictability_risk": 15.0
+      }
+    },
+    {
+      "id": "syn_ai_severe_05",
+      "label": 1,
+      "category": "severe_ai_revised_compression",
+      "text": "Platform-native observability eliminates blind-spot fragmentation via deterministic trace-level instrumentation. Throughput optimization demands zero-overhead serialization rather than post-hoc sampling heuristics. Standardized schema governance guarantees cross-team interoperability across multi-region microservice topologies.",
+      "span_metrics": {
+        "ppl": 34.5,
+        "rank1000plus_pct": 3.4,
+        "predictability_risk": 9.5
+      }
+    },
+    {
+      "id": "syn_ai_severe_06",
+      "label": 1,
+      "category": "severe_long_sentence_academic",
+      "text": "Hydrological modeling across semi-arid agricultural watersheds indicates that seasonal reservoir depletion reflects cumulative extraction pressures combined with shifting precipitation timing across multi-year drought cycles, which consequently complicates downstream irrigation scheduling for cooperative water districts operating under fixed statutory allocation formulas. Institutional adaptation therefore necessitates transparent measurement protocols alongside flexible seasonal transfer mechanisms that accommodate variable snowpack accumulation.",
+      "span_metrics": {
+        "ppl": 23.8,
+        "rank1000plus_pct": 1.1,
+        "predictability_risk": 18.5
+      }
+    },
+    {
+      "id": "syn_human_01",
+      "label": 0,
+      "category": "natural_scholarly_first_person",
+      "text": "In my field notes from three regional bus depots, the charging bottleneck rarely came from the buses themselves. Instead, crews waited on older utility transformers that tripped whenever four fast chargers ran at once. We tried staggering overnight shifts, and that helped for a few weeks, though winter cold still cut daily range by nearly a fifth. If a city buys new electric coaches before it upgrades those feeder lines, drivers end up parking half the fleet by noon.",
+      "span_metrics": {
+        "ppl": 16.8,
+        "rank1000plus_pct": 0.4,
+        "predictability_risk": 22.0
+      }
+    },
+    {
+      "id": "syn_human_02",
+      "label": 0,
+      "category": "natural_scholarly_mixed_cadence",
+      "text": "When we checked the log files from the storage nodes, the spike did not look like a disk failure at all. Most timeouts came in short bursts right after noon, when backup jobs overlapped with client uploads. I moved the compaction window back by two hours, and the tail latency dropped right away. That fix is simple, yet teams often miss it because alerts point to CPU load rather than queue depth.",
+      "span_metrics": {
+        "ppl": 15.4,
+        "rank1000plus_pct": 0.3,
+        "predictability_risk": 25.1
+      }
+    },
+    {
+      "id": "syn_human_03",
+      "label": 0,
+      "category": "natural_scholarly_hydrology",
+      "text": "Canal gauges tell a plainer story than the annual water board summaries do. By late July, the upper ditch loses almost a third of its flow to seepage before it ever reaches the orchard gates. Farmers know this, so they pump groundwater early in the morning, even when the district rules tell them to wait. Unless we line the worst three miles of that channel, paper quotas will keep missing what actually leaves the river.",
+      "span_metrics": {
+        "ppl": 17.2,
+        "rank1000plus_pct": 0.5,
+        "predictability_risk": 20.4
+      }
+    },
+    {
+      "id": "syn_human_04",
+      "label": 0,
+      "category": "natural_scholarly_ecology",
+      "text": "After four summers of sampling the same meadow plots, I still cannot tell which plots got extra nitrogen just by looking at the grass height. You have to dig into the top two inches of soil to see the change, where the fine roots thin out and dark fungal mats shrink back. We had expected a sharp jump in clover cover, but drought in year two wiped out most of that early gain.",
+      "span_metrics": {
+        "ppl": 16.1,
+        "rank1000plus_pct": 0.4,
+        "predictability_risk": 23.5
+      }
+    },
+    {
+      "id": "syn_human_05",
+      "label": 0,
+      "category": "natural_scholarly_coastal",
+      "text": "Low concrete seawalls look tidy on a town map, yet they often push storm surge sideways into the next cove. During the October king tide, water poured around the north end of our test wall and flooded two boatyards that had stayed dry for decades. Still, residents liked the open view, so they voted down a taller berm. In cases like this, I think a marsh buffer buys more time than another foot of concrete.",
+      "span_metrics": {
+        "ppl": 15.9,
+        "rank1000plus_pct": 0.2,
+        "predictability_risk": 24.0
+      }
+    },
+    {
+      "id": "syn_human_06",
+      "label": 0,
+      "category": "natural_scholarly_methods",
+      "text": "Before we trust any new benchmark score, we ought to check how the test split was built. Two years ago, our lab ran a quick script that seemed to beat every baseline by nine points, only to find later that duplicate rows had leaked across folders. It was an embarrassing week, but it taught us to inspect raw counts first. Good tooling helps, though a careful read of fifty random rows still catches bugs that summary tables hide.",
+      "span_metrics": {
+        "ppl": 16.5,
+        "rank1000plus_pct": 0.3,
+        "predictability_risk": 21.8
+      }
+    }
+  ],
+  "cross_section_cases": [
+    {
+      "id": "boundary_uniform_ai",
+      "expected_boundary_flag": true,
+      "section_a": "When utility planners review regional grid upgrades, they often assume that battery storage alone can stabilize afternoon demand across suburban feeders. That assumption usually holds only if local transformers can carry extra charging cycles without overheating.",
+      "section_b": "Moreover, automated demand modulation facilitates reliable renewable integration across municipal distribution circuits. Systematic telemetry validation consequently supports resilient operational governance throughout seasonal weather transitions."
+    },
+    {
+      "id": "boundary_varied_human",
+      "expected_boundary_flag": false,
+      "section_a": "At the north substation, crews still log transformer heat by hand whenever summer load climbs past eighty percent. We found that two older fans rattled loose every May, which explained most of the afternoon trips.",
+      "section_b": "That simple check changed how our team schedules repairs. Instead of waiting for a pager alert at dinner, I walk the yard at two o'clock, listen for the rattle, and swap the belt before peak draw hits."
+    }
+  ]
+}

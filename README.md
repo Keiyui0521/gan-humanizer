@@ -2,7 +2,7 @@
 
 An **AI-detection-first GAN + RSI humanization workflow and offline Apple Silicon MLX next-token predictability detector**, packaged as an Agent Skill (`~/.agents/skills/gan-humanizer`) and standalone Python CLI.
 
-Instead of doing a single lazy rewrite and hoping it sounds less robotic, `gan-humanizer` v0.5.0 pairs a **two-axis local discriminator** (Axis 1: dual-model Binoculars + analytical Fast-DetectGPT conditional curvature `fast_detect_z` + Perplexity + GLTR token-rank bands + burstiness + anti-gibberish ceiling; Axis 2: domain-general AI-revised stylometric risk `ai_revised_risk`) and **multi-model cross-detector voting with Sample FPR Sanity Guard** (`compare --cross-check` supporting RoBERTa, DeBERTa, and Desklib) with **Best-of-3 de-compressed rewriting**, **cross-paragraph restructuring** (Step 4.6), and an **isolated Two-Tier Fidelity judge** that locks every substantive claim, warrant, attribution, and citation while allowing AI structural filler to be cut.
+Instead of doing a single lazy rewrite and hoping it sounds less robotic, `gan-humanizer` **v0.6.0** pairs a **two-axis local discriminator** (Axis 1: dual-model Binoculars + analytical Fast-DetectGPT conditional curvature `fast_detect_z` + Perplexity + GLTR token-rank bands + burstiness + anti-gibberish ceiling; Axis 2: domain-general AI-revised & Pangram-aligned stylometric risk `ai_revised_risk` / `pangram_alignment_risk` with `--calibration-profile default|pangram`), **multi-model cross-detector voting with Sample FPR Sanity Guard** (`compare --cross-check` supporting RoBERTa, DeBERTa, and Desklib), and **optional cost-capped, SHA-256 cached, targeted Pangram probing** (`--pangram-probe`) with **Best-of-3 de-compressed rewriting**, **cross-paragraph restructuring** (Step 4.6), and an **isolated Two-Tier Fidelity judge** that locks every substantive claim, warrant, attribution, and citation while allowing AI structural filler to be cut.
 
 ---
 
@@ -19,12 +19,14 @@ v0 (Input Text)
 │     • Scores every paragraph & sliding window on Apple Silicon (~1.2s)  │
 │     • Rejects AI-predictable hot zones (REJECT_AI) AND gibberish /      │
 │       thesaurus salad (REJECT_GIBBERISH, >1000-rank ceiling)            │
-│     • Flags lexical & RoBERTa-sensitive syntax_* tells                  │
+│     • Flags amber-zone paragraphs (amber_warning, 38–61 risk), lexical  │
+│       & RoBERTa/Turnitin-sensitive syntax_*/turnitin_* tells            │
 │     • Leaves PASS paragraphs untouched                                  │
 │                                                                         │
 │  2. Hot-Zone Best-of-3 Rewriting (Gemini 4 — plain SVO academic prose)  │
-│     • Bans 4 advanced LLM syntax patterns (opener/with/trailing         │
-│       participles, balanced semicolon antithesis) & cuts AI filler      │
+│     • Targets ai_revised_risk < 35.0, long_sent_ratio <= 0.30,          │
+│       short4_ratio >= 0.46, nom_ratio <= 0.05, commas_per_sent >= 1.2   │
+│     • Breaks cross-section transition uniformity & cuts AI filler       │
 │     • Variant A: Logic / clause inversion                               │
 │     • Variant B: High density + clustered burstiness                    │
 │     • Variant C: Non-default accurate verbs + stripped connectives      │
@@ -32,18 +34,17 @@ v0 (Input Text)
 │  3. Joint MLX + RoBERTa Selection + Two-Tier Fidelity Gate              │
 │     • ai_detector.py compare --doc <current> --paragraph <k>            │
 │       --cross-check ranks all 3 variants jointly (~1.1s MLX + ~0.15s    │
-│       RoBERTa MPS), prioritizing both_pass over MLX-only passes         │
-│     • Isolated D_fidelity audits against Frozen Substance only:         │
-│       HARD VETO on dropped warrants/attributions/citations or awkward   │
-│       prose; ALLOWED on cut AI filler, merged/split paragraphs, plain   │
-│       SVO syntax, cut connectives, natural pronouns, varied rhythm      │
+│       RoBERTa MPS), prioritizing both_pass and < 35.0 amber exit        │
+│     • Optional --pangram-probe probes only cooled recommended winners   │
+│       with SHA-256 caching + hard --pangram-budget caps                 │
+│     • Isolated D_fidelity audits against Frozen Substance only          │
 │     • Non-destructive RSI versioning (v0, v1, v2...) + ledger.md        │
 │                                                                         │
-│  4. Step 4.5 Lexical & Syntax Sweep + Step 4.6 Restructuring Pass       │
-│     • Step 4.5 cleans residual lexical_tells & syntax_* tags            │
-│     • Step 4.6 triggers on mlx_only_pass: breaks 1-to-1 paragraph       │
-│       cloning (merges/splits paragraphs, reorders threads) to reach     │
-│       clean both_pass under full-document D_fidelity verification       │
+│  4. Step 4.5 Amber/Lexical Sweep + Step 4.6 Restructuring Pass          │
+│     • Step 4.5 clears residual tells, amber_warning, & boundary echoes  │
+│     • Step 4.6 triggers on trusted mlx_only_pass: merges/splits         │
+│       paragraphs & reorders threads under full-doc D_fidelity audit     │
+│     • Full-document --pangram reserved strictly for final verification  │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -97,6 +98,9 @@ DETECTOR_SCRIPT="$HOME/.agents/skills/gan-humanizer/scripts/ai_detector.py"
 # Score a document + independent RoBERTa cross-family check
 "$DETECTOR_PY" "$DETECTOR_SCRIPT" score --file essay.md --cross-check --json
 
+# Score with the stricter Pangram-calibrated profile (max_ai_revised_risk=44.0, sweet_spot_ppl_max=25.0)
+"$DETECTOR_PY" "$DETECTOR_SCRIPT" score --file essay.md --calibration-profile pangram --cross-check --json
+
 # Score calibrated against your own writing sample (also emits stylometric_distance)
 "$DETECTOR_PY" "$DETECTOR_SCRIPT" score --file essay.md --sample my_sample.md --json
 
@@ -104,30 +108,51 @@ DETECTOR_SCRIPT="$HOME/.agents/skills/gan-humanizer/scripts/ai_detector.py"
 "$DETECTOR_PY" "$DETECTOR_SCRIPT" compare \
   --doc essay.md --paragraph 2 \
   --candidates candA.txt candB.txt candC.txt \
-  --cross-check --max-prefix-tokens 512 --json
-
-# Optional: override cross-check classifier model/threshold (defaults: fakespot-ai/roberta-base-ai-text-detection-v1, 0.50)
-"$DETECTOR_PY" "$DETECTOR_SCRIPT" compare \
-  --doc essay.md --paragraph 2 \
-  --candidates candA.txt candB.txt candC.txt \
-  --cross-check --classifier-threshold 0.50 --json
+  --calibration-profile pangram --cross-check --max-prefix-tokens 512 --json
 
 # Optional stronger 3B model pair
 "$DETECTOR_PY" "$DETECTOR_SCRIPT" score --file essay.md --preset strong --json
 
-# Strictly opt-in Pangram external API check (default off; requires PANGRAM_API_KEY in env or ~/.config/gan-humanizer/.env)
+# Optional cost-aware targeted Pangram probe (only hot/amber/window segments, SHA-256 cached, budget-capped)
+"$DETECTOR_PY" "$DETECTOR_SCRIPT" score \
+  --file essay.md --calibration-profile pangram \
+  --pangram-probe --pangram-scope auto --pangram-max-targets 3 \
+  --pangram-budget 5 --pangram-budget-file run_pangram_budget.json --json
+
+# Strictly opt-in full-document Pangram check (reserve for final verification only)
 "$DETECTOR_PY" "$DETECTOR_SCRIPT" score --file essay.md --pangram --json
 ```
 
-### 3. Running Automated Tests
+### 3. Running Automated Tests & Offline Benchmarks
 
 ```bash
-# Fast zero-model unit & regression tests (< 1s)
-"$HOME/.agents/skills/gan-humanizer/.venv/bin/python" -m pytest tests/test_ai_detector.py -m "not mlx" -v
+# Fast zero-model unit & regression tests (0 MLX / 0 live Pangram API calls)
+"$HOME/.agents/skills/gan-humanizer/.venv/bin/python" -m pytest tests/ -m "not mlx" -v
 
-# Full suite including live 5,000-word MLX timing & RoBERTa --cross-check tests
-"$HOME/.agents/skills/gan-humanizer/.venv/bin/python" -m pytest tests/test_ai_detector.py -v
+# Full suite including live MLX & RoBERTa --cross-check tests (0 live Pangram API calls)
+"$HOME/.agents/skills/gan-humanizer/.venv/bin/python" -m pytest tests/ -v
+
+# Reproducible 100% offline Pangram calibration evaluation on synthetic fixtures (0 live API calls)
+"$HOME/.agents/skills/gan-humanizer/.venv/bin/python" benchmarks/eval_pangram_offline.py --json
+
+# Evaluate local saved Pangram-scored run directories offline (path passed via CLI/env only)
+"$HOME/.agents/skills/gan-humanizer/.venv/bin/python" benchmarks/eval_pangram_offline.py --runs-root "$GAN_HUMANIZER_RUNS_ROOT" --json
 ```
+
+---
+
+## What's New in v0.6.0 (Offline Pangram Mining + Cost-Aware Probing)
+
+Offline analysis of two saved Pangram v4.1 iterative datasets (`N = 483` scored paragraphs + `25` isolated section probes vs. stitched full documents; `0` live API calls) revealed why `v0.5.0`'s `62.0` cutoff missed `90.3%` of Pangram-flagged paragraphs — almost all sitting in a `38–61` "amber zone" — and why isolated section probes at `0%` AI still triggered cross-boundary sliding-window flags when stitched into a full essay. `v0.6.0` closes both gaps:
+
+1. **5 New Pangram-Mined Stylometric Features + `pangram_alignment_risk`**: `compute_ai_revised_metrics()` adds `short4_ratio` (`<= 4`-char author words), `nom_ratio` (`-tion/-sion/-ment/-ness/-ity/-ance/-ence` nominalizations), `first_person_rate` (`I/we/my/our/me/us`), `commas_per_sent`, and `long_sent_ratio` (`>= 30`-word sentences), blending them into `ai_revised_risk` and exposing `pangram_alignment_risk` plus informational `amber_warning` (`>= 42.0` on `PASS` paragraphs, tagging `pangram_amber_risk`).
+2. **`--calibration-profile default|pangram`**: Preserves exact `v0.5.0` thresholds in `default` (`max_ai_revised_risk = 62.0`, `0.0000` FPR) while adding `--calibration-profile pangram` (`max_ai_revised_risk = 44.0`, `sweet_spot_ppl_max = 25.0`, tighter priors), raising combined recall **3.72×** (`0.0971 -> 0.3617`) and capturing **`75 / 78` (`96.2%`)** of amber-zone flagged paragraphs (`benchmarks/pangram_calibration_report.md`).
+3. **Cost-Capped, SHA-256 Cached, Targeted `--pangram-probe`**:
+   - `execute_pangram_request()` checks a per-`(model, text)` SHA-256 disk cache (`~/.cache/gan-humanizer/pangram_cache`) **before** API key lookup or budget consumption (`0` HTTP calls / `0` budget on cache hits).
+   - `PangramBudgetTracker` enforces `--pangram-budget` (default `5`) and optional `--pangram-budget-file` with fail-closed corruption handling and pre-dispatch incrementation.
+   - `score --pangram-probe` targets only hot paragraphs or cross-boundary windows (`--pangram-scope auto|paragraph|window`, `--pangram-targets`, `--pangram-max-targets`, making `0` API calls on clean documents), `compare --pangram-probe` probes only a cooled `recommended` winner, and `--pangram-log-file` records privacy-safe metadata (`sha256`, counts, budget) with zero essay text or API keys.
+4. **Updated Rewriting Guidance (`SKILL.md`) & Reproducible Offline Benchmark**: Enforces `ai_revised_risk < 35.0`, `long_sent_ratio <= 0.30`, `short4_ratio >= 0.46`, `nom_ratio <= 0.05`, `commas_per_sent >= 1.2`, natural first-person/epistemic stance, and cross-section transition diversity, backed by `benchmarks/eval_pangram_offline.py` and `benchmarks/pangram_offline_fixtures.json`.
+5. **Baseline Integrity Erratum**: Added an explicit R4 erratum to [`benchmarks/v05_turnitin_gap_analysis.md`](benchmarks/v05_turnitin_gap_analysis.md) confirming `h1` and `h2` are excluded from all `v0.6.0+` calibration and human baseline data.
 
 ---
 
@@ -190,6 +215,8 @@ Evaluated on **56 real online English documents** across 4 cohorts ([`benchmarks
 | **Humanities (*Bhagavad Gita*, GPT-3.5-Turbo)** | `REJECT_AI` (Risk `82.6`, RoB `0.9999`) | `mlx_only_pass` (PPL `20.55`, RoB `0.9999`, `7 syntax_*`) | **`both_pass`** (MLX `6.8`, PPL **`21.73`**, RoB **`0.0150`**, `0` tells) | **15/15 Frozen Substance** |
 
 Full methodology, tables, and side-by-side excerpts:
+- [`benchmarks/pangram_calibration_report.md`](benchmarks/pangram_calibration_report.md) (v0.6.0 offline Pangram signal mining, amber-zone recall, & cross-section boundary report)
+- [`benchmarks/v05_turnitin_gap_analysis.md`](benchmarks/v05_turnitin_gap_analysis.md) (v0.5.0 empirical gap analysis with R4 baseline erratum)
 - [`benchmarks/v03_cross_detector_report.md`](benchmarks/v03_cross_detector_report.md) (v0.3 joint MLX + RoBERTa `both_pass` verification & side-by-side excerpts)
 - [`benchmarks/large_benchmark_report.md`](benchmarks/large_benchmark_report.md) (v0.2 N = 56 Train/Test + ESL + RoBERTa cross-check)
 - [`benchmarks/detector_benchmark.md`](benchmarks/detector_benchmark.md)
@@ -209,27 +236,31 @@ gan-humanizer/
 ├── install.sh
 ├── skills/
 │   └── gan-humanizer/
-│       ├── SKILL.md                  # v0.5 Agent Skill workflow (Gemini 4 + Two-Axis + Sample FPR Guard)
+│       ├── SKILL.md                      # v0.6.0 Agent Skill workflow (Pangram-calibrated + Cost-Aware Probing)
 │       └── scripts/
-│           └── ai_detector.py        # Offline MLX Binoculars + Fast-DetectGPT + Axis 2 + Ensemble CLI
+│           └── ai_detector.py            # Offline MLX Binoculars + Fast-DetectGPT + Axis 2 + Ensemble + Cached Pangram CLI
 ├── tests/
-│   └── test_ai_detector.py           # Automated pytest unit + live MLX/RoBERTa integration suite
+│   └── test_ai_detector.py               # Automated pytest unit + live MLX/RoBERTa integration suite
 └── benchmarks/
-    ├── v03_cross_detector_report.md  # v0.3 cross-detector both_pass report & side-by-side excerpts
-    ├── eval_corpus.py                # Reproducible N=56 multi-cohort train/test evaluator
-    ├── sources_v2.md                 # Provenance for all 56 real online docs (pre-2022 + ESL + 6 LLMs)
-    ├── large_benchmark_report.md     # v0.2 held-out evaluation + cross-detector transfer analysis
-    ├── sources.md                    # Provenance for the initial 6-paper benchmark
-    ├── detector_benchmark.md         # v0.1 before/after calibration evaluation
-    ├── multi_round_report.md         # Multi-round cooling on GPT-4o & GPT-3.5 real papers
-    └── hardening_report.md           # Regression checks + live Gemini 4 run on Gemini 3.8 Flash paper
+    ├── eval_pangram_offline.py           # Reproducible 100% offline Pangram calibration & separation evaluator
+    ├── pangram_offline_fixtures.json     # CI-safe synthetic/anonymized prose & boundary fixtures
+    ├── pangram_calibration_report.md     # v0.6.0 offline Pangram signal mining & calibration report
+    ├── v05_turnitin_gap_analysis.md      # v0.5.0 empirical gap analysis (+ R4 erratum)
+    ├── v03_cross_detector_report.md      # v0.3 cross-detector both_pass report & side-by-side excerpts
+    ├── eval_corpus.py                    # Reproducible N=56 multi-cohort train/test evaluator
+    ├── sources_v2.md                     # Provenance for all 56 real online docs (pre-2022 + ESL + 6 LLMs)
+    ├── large_benchmark_report.md         # v0.2 held-out evaluation + cross-detector transfer analysis
+    ├── sources.md                        # Provenance for the initial 6-paper benchmark
+    ├── detector_benchmark.md             # v0.1 before/after calibration evaluation
+    ├── multi_round_report.md             # Multi-round cooling on GPT-4o & GPT-3.5 real papers
+    └── hardening_report.md               # Regression checks + live Gemini 4 run on Gemini 3.8 Flash paper
 ```
 
 ---
 
 ## Disclaimer
 
-The local MLX detector (`Qwen2.5-1.5B` / `3B`) is an offline statistical predictability proxy modeled on published Binoculars, Perplexity, GLTR, and sliding-window principles. It does not guarantee any specific score on proprietary third-party detectors (such as Turnitin or GPTZero). Always review generated edits carefully to verify accuracy, citations, and compliance with your institution's academic integrity policies.
+The local MLX detector (`Qwen2.5-1.5B` / `3B`) is an offline statistical predictability proxy modeled on published Binoculars, Perplexity, GLTR, and sliding-window principles. It does not guarantee any specific score on proprietary third-party detectors (such as Turnitin, Pangram, or GPTZero). Always review generated edits carefully to verify accuracy, citations, and compliance with your institution's academic integrity policies.
 
 ## License
 

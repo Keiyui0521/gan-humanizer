@@ -31,16 +31,21 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fcntl
+import hashlib
 import io
 import json
 import math
 import os
 import re
 import sys
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -57,6 +62,22 @@ DEFAULT_CLASSIFIER_THRESHOLD = 0.50
 DEFAULT_MAX_PREFIX_TOKENS = 512
 PANGRAM_TASK_ENDPOINT = "https://text.external-api.pangram.com/task"
 DEFAULT_PANGRAM_ENV_PATH = Path.home() / ".config" / "gan-humanizer" / ".env"
+DEFAULT_PANGRAM_CACHE_DIR = Path.home() / ".cache" / "gan-humanizer" / "pangram_cache"
+DEFAULT_PANGRAM_LOG_PATH = Path.home() / ".cache" / "gan-humanizer" / "pangram_audit.jsonl"
+DEFAULT_PANGRAM_BUDGET = 5
+PANGRAM_RESPONSE_KEYS = (
+    "headline",
+    "prediction",
+    "fraction_ai",
+    "fraction_ai_assisted",
+    "fraction_human",
+    "windows",
+    "version",
+)
+
+
+class PangramBudgetExceededError(RuntimeError):
+    """Raised when the configured live Pangram API call budget is exhausted."""
 
 MODEL_PRESETS: Dict[str, Tuple[str, str]] = {
     "fast": (DEFAULT_PERFORMER_MODEL, DEFAULT_OBSERVER_MODEL),
@@ -92,7 +113,47 @@ DEFAULT_AI_REVISED_PRIORS: Dict[str, float] = {
     "c_ref": 0.14,
     "p_ref": 0.18,
     "hyph_ref": 0.10,
+    "s4_ref": 0.48,
+    "nom_ref": 0.045,
+    "fp_ref": 0.015,
+    "comma_ref": 1.25,
 }
+
+CALIBRATION_PROFILES: Dict[str, Dict[str, Dict[str, float]]] = {
+    "default": {
+        "thresholds": {},
+        "priors": {},
+    },
+    "pangram": {
+        "thresholds": {
+            "max_ai_revised_risk": 44.0,
+            "sweet_spot_ppl_max": 25.0,
+        },
+        "priors": {
+            "f_ref": 0.42,
+            "a_ref": 0.055,
+            "w_ref": 5.15,
+            "c_ref": 0.13,
+            "p_ref": 0.14,
+            "hyph_ref": 0.08,
+            "s4_ref": 0.50,
+            "nom_ref": 0.040,
+            "fp_ref": 0.020,
+            "comma_ref": 1.35,
+        },
+    },
+}
+
+
+def resolve_calibration_profile(profile: str = "default") -> Tuple[Dict[str, float], Dict[str, float]]:
+    """Return baseline (thresholds, priors) for a named calibration profile."""
+    if profile not in CALIBRATION_PROFILES:
+        raise ValueError(f"Unknown calibration profile: {profile}")
+    thresholds = dict(DEFAULT_THRESHOLDS)
+    thresholds.update(CALIBRATION_PROFILES[profile]["thresholds"])
+    priors = dict(DEFAULT_AI_REVISED_PRIORS)
+    priors.update(CALIBRATION_PROFILES[profile]["priors"])
+    return thresholds, priors
 
 # Academic abbreviations that should not trigger sentence splits
 _ABBREV_RE = re.compile(
@@ -976,6 +1037,8 @@ _AI_REV_FUNC_WORDS = (
         }
     )
 )
+_AI_REV_FIRST_PERSON = frozenset({"i", "we", "my", "our", "me", "us"})
+_AI_REV_NOM_RE = re.compile(r"(?:tion|sion|ment|ness|ity|ance|ence)s?$", re.IGNORECASE)
 _AI_REV_PRON_OPENERS = frozenset(
     {"i", "we", "you", "he", "she", "it", "they", "this", "that", "these", "those", "there", "here"}
 )
@@ -1079,6 +1142,11 @@ def _zero_stylometrics() -> Dict[str, float]:
         "bin_contrast_per_sent": 0.0,
         "triad_per_sent": 0.0,
         "gerund_opener_rate": 0.0,
+        "short4_ratio": 0.0,
+        "nom_ratio": 0.0,
+        "first_person_rate": 0.0,
+        "commas_per_sent": 0.0,
+        "long_sent_ratio": 0.0,
     }
 
 
@@ -1104,6 +1172,14 @@ def resolve_ai_revised_priors(
             resolved["c_ref"] = round(float(np.clip(float(src["consec_long_ratio"]), 0.10, 0.18)), 4)
         if src.get("pron_opener_rate") is not None:
             resolved["p_ref"] = round(float(np.clip(float(src["pron_opener_rate"]), 0.10, 0.25)), 4)
+        if src.get("short4_ratio") is not None:
+            resolved["s4_ref"] = round(float(np.clip(float(src["short4_ratio"]), 0.42, 0.54)), 4)
+        if src.get("nom_ratio") is not None:
+            resolved["nom_ref"] = round(float(np.clip(float(src["nom_ratio"]), 0.03, 0.06)), 4)
+        if src.get("first_person_rate") is not None:
+            resolved["fp_ref"] = round(float(np.clip(float(src["first_person_rate"]), 0.005, 0.03)), 4)
+        if src.get("commas_per_sent") is not None:
+            resolved["comma_ref"] = round(float(np.clip(float(src["commas_per_sent"]), 1.0, 1.8)), 4)
     return resolved
 
 
@@ -1114,10 +1190,10 @@ def compute_ai_revised_metrics(
     priors: Optional[Dict[str, float]] = None,
     sweet_spot_ppl_max: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Compute domain-general author-prose stylometrics and AI-revised risk (0..100)."""
+    """Compute domain-general author-prose stylometrics, AI-revised risk, and Pangram alignment risk (0..100)."""
     paras = [p for p in split_paragraphs(text) if p.is_prose]
     if not paras:
-        return {"stylometrics": _zero_stylometrics(), "ai_revised_risk": 0.0}
+        return {"stylometrics": _zero_stylometrics(), "ai_revised_risk": 0.0, "pangram_alignment_risk": 0.0}
 
     author_paras: List[str] = []
     sent_lens: List[int] = []
@@ -1134,7 +1210,7 @@ def compute_ai_revised_metrics(
     author_text = "\n\n".join(author_paras)
     own_words = re.findall(r"[A-Za-z]+(?:['’-][A-Za-z]+)*", author_text)
     if not own_words:
-        return {"stylometrics": _zero_stylometrics(), "ai_revised_risk": 0.0}
+        return {"stylometrics": _zero_stylometrics(), "ai_revised_risk": 0.0, "pangram_alignment_risk": 0.0}
 
     n_words = len(own_words)
     low_words = [w.lower() for w in own_words]
@@ -1149,11 +1225,15 @@ def compute_ai_revised_metrics(
         if n_words >= 2
         else 0.0
     )
+    short4_ratio = sum(1 for w in own_words if len(w) <= 4) / n_words
+    nom_ratio = sum(1 for w in own_words if len(w) >= 7 and _AI_REV_NOM_RE.search(w)) / n_words
+    first_person_rate = sum(1 for w in low_words if w in _AI_REV_FIRST_PERSON) / n_words
 
     if len(sent_lens) >= 2 and float(np.mean(sent_lens)) > 0:
         sent_len_cv = float(np.std(sent_lens, ddof=0) / np.mean(sent_lens))
     else:
         sent_len_cv = 0.0
+    long_sent_ratio = sum(1 for wc in sent_lens if wc >= 30) / len(sent_lens) if sent_lens else 0.0
 
     author_sents: List[str] = []
     for ap in author_paras:
@@ -1190,6 +1270,7 @@ def compute_ai_revised_metrics(
 
     hyphen_matches = re.findall(r"\b[A-Za-z]{2,}(?:-[A-Za-z]{2,})+\b", author_text)
     hyphen_per_sent = len(hyphen_matches) / n_asents if author_sents else 0.0
+    commas_per_sent = author_text.count(",") / n_asents if author_sents else 0.0
     bin_contrast_per_sent = _count_binary_contrasts(author_text) / n_asents if author_sents else 0.0
     triad_per_sent = _count_rule_of_three(author_text) / n_asents if author_sents else 0.0
 
@@ -1207,6 +1288,11 @@ def compute_ai_revised_metrics(
         "bin_contrast_per_sent": round(float(bin_contrast_per_sent), 4),
         "triad_per_sent": round(float(triad_per_sent), 4),
         "gerund_opener_rate": round(float(gerund_opener_rate), 4),
+        "short4_ratio": round(float(short4_ratio), 4),
+        "nom_ratio": round(float(nom_ratio), 4),
+        "first_person_rate": round(float(first_person_rate), 4),
+        "commas_per_sent": round(float(commas_per_sent), 4),
+        "long_sent_ratio": round(float(long_sent_ratio), 4),
     }
 
     ref = resolve_ai_revised_priors(priors=priors, sample_style=sample_style)
@@ -1220,7 +1306,13 @@ def compute_ai_revised_metrics(
         np.clip(bin_contrast_per_sent * 2.5 + triad_per_sent * 3.0 + gerund_opener_rate * 2.0, 0.0, 1.0)
     )
 
-    base = (
+    s4_def = float(np.clip((ref["s4_ref"] - short4_ratio) / 0.14, 0.0, 1.0))
+    nom_exc = float(np.clip((nom_ratio - ref["nom_ref"]) / 0.045, 0.0, 1.0))
+    fp_def = float(np.clip((ref["fp_ref"] - first_person_rate) / 0.020, 0.0, 1.0))
+    comma_def = float(np.clip((ref["comma_ref"] - commas_per_sent) / 1.00, 0.0, 1.0))
+    longs_exc = float(np.clip((long_sent_ratio - 0.35) / 0.45, 0.0, 1.0))
+
+    legacy = (
         0.24 * func_def
         + 0.18 * aux_def
         + 0.14 * wlen_exc
@@ -1229,6 +1321,19 @@ def compute_ai_revised_metrics(
         + 0.10 * hyph_exc
         + 0.10 * disc_tells
     ) * 100.0
+
+    pg_align = (
+        0.22 * wlen_exc
+        + 0.18 * clong_exc
+        + 0.16 * s4_def
+        + 0.14 * func_def
+        + 0.12 * fp_def
+        + 0.08 * comma_def
+        + 0.05 * nom_exc
+        + 0.05 * hyph_exc
+    ) * 100.0
+
+    base = 0.50 * legacy + 0.50 * pg_align + 4.0 * longs_exc
 
     if span_metrics is not None:
         rank1k = float(span_metrics.get("rank1000plus_pct") or 0.0)
@@ -1240,9 +1345,11 @@ def compute_ai_revised_metrics(
             base += 8.0
 
     ai_revised_risk = round(float(np.clip(base, 0.0, 100.0)), 2)
+    pangram_alignment_risk = round(float(np.clip(pg_align, 0.0, 100.0)), 2)
     return {
         "stylometrics": stylometrics,
         "ai_revised_risk": ai_revised_risk,
+        "pangram_alignment_risk": pangram_alignment_risk,
     }
 
 
@@ -1258,7 +1365,7 @@ def load_calibration_file(path_str: str) -> Tuple[Dict[str, float], Dict[str, fl
     prior_overrides: Dict[str, float] = {}
     if isinstance(raw.get("thresholds"), dict):
         for k, v in raw["thresholds"].items():
-            if k in DEFAULT_THRESHOLDS and v is not None:
+            if (k in DEFAULT_THRESHOLDS or k == "amber_ai_revised_risk") and v is not None:
                 thresh_overrides[k] = float(v)
     if isinstance(raw.get("priors"), dict):
         for k, v in raw["priors"].items():
@@ -1314,6 +1421,11 @@ def compute_stylometric_distance(
         "hyphen_per_sent",
         "pron_opener_rate",
         "sent_len_cv",
+        "short4_ratio",
+        "nom_ratio",
+        "first_person_rate",
+        "commas_per_sent",
+        "long_sent_ratio",
     ):
         pd = _pair_delta(k)
         if pd is not None:
@@ -1946,6 +2058,7 @@ class MLXDetectorEngine:
             "stylometrics": sample_stylo,
             "calibrated_priors": calibrated_priors,
             "ai_revised_risk": doc.get("ai_revised_risk", 0.0),
+            "pangram_alignment_risk": doc.get("pangram_alignment_risk", 0.0),
         }
         return thresholds, sample_summary
 
@@ -2014,8 +2127,10 @@ class MLXDetectorEngine:
                         "ai_risk_score": 0.0,
                         "predictability_risk": 0.0,
                         "ai_revised_risk": 0.0,
+                        "pangram_alignment_risk": 0.0,
                         "stylometrics": _zero_stylometrics(),
                         "sweet_spot_warning": False,
+                        "amber_warning": False,
                         "lexical_tells": [],
                         "echo_overlap_with_prev": 0.0,
                         "word_count": count_words(p.text),
@@ -2061,6 +2176,7 @@ class MLXDetectorEngine:
             )
             metrics["stylometrics"] = p_ai_rev["stylometrics"]
             metrics["ai_revised_risk"] = p_ai_rev["ai_revised_risk"]
+            metrics["pangram_alignment_risk"] = p_ai_rev["pangram_alignment_risk"]
             metrics["predictability_risk"] = (
                 self._compute_predictability_risk(metrics)
                 if (metrics["token_count"] >= 10 and metrics["word_count"] >= active_thresholds["min_words_for_verdict"] and metrics["ppl"] is not None)
@@ -2070,9 +2186,13 @@ class MLXDetectorEngine:
             sweet_spot_warning = bool(
                 verdict == "PASS" and metrics["ppl"] is not None and metrics["ppl"] > sweet_spot_max
             )
+            amber_thresh = float(active_thresholds.get("amber_ai_revised_risk", 42.0))
+            amber_warning = bool(verdict == "PASS" and metrics["ai_revised_risk"] >= amber_thresh)
             lexical_tells = detect_lexical_tells(p.text, prev_prose_text)
             if sweet_spot_warning and "turnitin_overcooked_compression" not in lexical_tells:
                 lexical_tells.append("turnitin_overcooked_compression")
+            if amber_warning and "pangram_amber_risk" not in lexical_tells:
+                lexical_tells.append("pangram_amber_risk")
             if (
                 metrics["rank1000plus_pct"] > 2.5
                 and (
@@ -2093,6 +2213,7 @@ class MLXDetectorEngine:
                     "reasons": reasons,
                     "ai_risk_score": ai_risk,
                     "sweet_spot_warning": sweet_spot_warning,
+                    "amber_warning": amber_warning,
                     "lexical_tells": lexical_tells,
                     "echo_overlap_with_prev": echo_overlap,
                     **metrics,
@@ -2135,6 +2256,7 @@ class MLXDetectorEngine:
                 )
                 w_metrics["stylometrics"] = w_ai_rev["stylometrics"]
                 w_metrics["ai_revised_risk"] = w_ai_rev["ai_revised_risk"]
+                w_metrics["pangram_alignment_risk"] = w_ai_rev["pangram_alignment_risk"]
                 w_metrics["predictability_risk"] = (
                     self._compute_predictability_risk(w_metrics)
                     if (w_metrics["token_count"] >= 10 and w_metrics["word_count"] >= active_thresholds["min_words_for_verdict"] and w_metrics["ppl"] is not None)
@@ -2145,6 +2267,7 @@ class MLXDetectorEngine:
                     {
                         "window_id": w_idx,
                         "sentence_range": [s_i + 1, s_i + len(w_sents)],
+                        "char_range": [w_start_char - prefix_len, w_end_char - prefix_len],
                         "paragraph_ids": w_para_ids,
                         "verdict": w_verdict,
                         "reasons": w_reasons,
@@ -2173,6 +2296,7 @@ class MLXDetectorEngine:
         )
         doc_metrics["stylometrics"] = doc_ai_rev["stylometrics"]
         doc_metrics["ai_revised_risk"] = doc_ai_rev["ai_revised_risk"]
+        doc_metrics["pangram_alignment_risk"] = doc_ai_rev["pangram_alignment_risk"]
         doc_metrics["predictability_risk"] = (
             self._compute_predictability_risk(doc_metrics)
             if (doc_metrics["token_count"] >= 10 and doc_metrics["word_count"] >= active_thresholds["min_words_for_verdict"] and doc_metrics["ppl"] is not None)
@@ -2490,6 +2614,229 @@ def load_pangram_api_key(env_path: Optional[Path] = None) -> str:
     )
 
 
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _write_json_atomic(target_path: Path, payload: Dict[str, Any]) -> None:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target_path.name}.",
+        suffix=".tmp",
+        dir=str(target_path.parent),
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, ensure_ascii=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, target_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _resolve_pangram_cache_dir(cache_dir: Optional[Path]) -> Optional[Path]:
+    if cache_dir is None:
+        return None
+    if cache_dir == DEFAULT_PANGRAM_CACHE_DIR:
+        env_dir = os.environ.get("GAN_HUMANIZER_PANGRAM_CACHE_DIR", "").strip()
+        if env_dir:
+            return Path(env_dir)
+    return Path(cache_dir)
+
+
+def _resolve_pangram_log_path(log_path: Optional[Path]) -> Optional[Path]:
+    if log_path is None:
+        return None
+    if log_path == DEFAULT_PANGRAM_LOG_PATH:
+        env_log = os.environ.get("GAN_HUMANIZER_PANGRAM_LOG", "").strip()
+        if env_log:
+            return Path(env_log)
+    return Path(log_path)
+
+
+def compute_pangram_cache_key(text: str, model: str = "default") -> Tuple[str, str]:
+    """Return (text_sha256, cache_key) for deterministic Pangram response caching."""
+    text_sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    cache_key = hashlib.sha256(f"{model}\n{text}".encode("utf-8")).hexdigest()
+    return text_sha256, cache_key
+
+
+def _read_pangram_cache(
+    cache_dir: Path,
+    cache_key: str,
+    text_sha256: str,
+    model: str,
+) -> Optional[Dict[str, Any]]:
+    cache_file = cache_dir / f"{cache_key}.json"
+    if not cache_file.is_file():
+        return None
+    try:
+        payload = json.loads(cache_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if (
+        payload.get("cache_key") != cache_key
+        or payload.get("text_sha256") != text_sha256
+        or payload.get("model") != model
+    ):
+        return None
+    resp = payload.get("response")
+    if not isinstance(resp, dict) or not all(k in resp for k in PANGRAM_RESPONSE_KEYS):
+        return None
+    return {k: resp[k] for k in PANGRAM_RESPONSE_KEYS}
+
+
+def _write_pangram_cache(
+    cache_dir: Path,
+    cache_key: str,
+    text_sha256: str,
+    model: str,
+    response: Dict[str, Any],
+) -> None:
+    payload = {
+        "cache_key": cache_key,
+        "text_sha256": text_sha256,
+        "model": model,
+        "cached_at_utc": _utc_now_iso(),
+        "response": {k: response.get(k) for k in PANGRAM_RESPONSE_KEYS},
+    }
+    _write_json_atomic(cache_dir / f"{cache_key}.json", payload)
+
+
+def append_pangram_audit_log(
+    log_path: Optional[Path],
+    *,
+    event: str,
+    mode: str,
+    model: str,
+    text_sha256: str,
+    word_count: int,
+    char_count: int,
+    cache_hit: bool,
+    live_call_made: bool,
+    budget_used: Optional[int],
+    budget_limit: Optional[int],
+) -> None:
+    """Append a strictly privacy-safe JSONL metadata entry (no raw text, windows, or API keys)."""
+    resolved_log = _resolve_pangram_log_path(log_path)
+    if resolved_log is None:
+        return
+    entry = {
+        "timestamp_utc": _utc_now_iso(),
+        "event": event,
+        "mode": mode,
+        "model": model,
+        "text_sha256": text_sha256,
+        "word_count": int(word_count),
+        "char_count": int(char_count),
+        "cache_hit": bool(cache_hit),
+        "live_call_made": bool(live_call_made),
+        "budget_used": budget_used,
+        "budget_limit": budget_limit,
+    }
+    resolved_log.parent.mkdir(parents=True, exist_ok=True)
+    with open(resolved_log, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+class PangramBudgetTracker:
+    """Hard-cap live Pangram API call counter with atomic, lock-safe JSON persistence."""
+
+    def __init__(
+        self,
+        max_calls: Optional[int] = DEFAULT_PANGRAM_BUDGET,
+        budget_file: Optional[Path] = None,
+    ) -> None:
+        if max_calls is not None and int(max_calls) < 0:
+            raise ValueError("max_calls must be >= 0")
+        self.max_calls: Optional[int] = int(max_calls) if max_calls is not None else None
+        self.budget_file: Optional[Path] = Path(budget_file) if budget_file is not None else None
+        self._thread_lock = threading.Lock()
+        self.live_calls_used: int = 0
+
+        if self.budget_file is not None and self.budget_file.exists():
+            with self._locked():
+                self.live_calls_used = self._read_budget_file()
+
+    @contextlib.contextmanager
+    def _locked(self):
+        with self._thread_lock:
+            if self.budget_file is None:
+                yield
+                return
+            self.budget_file.parent.mkdir(parents=True, exist_ok=True)
+            lock_path = Path(f"{self.budget_file}.lock")
+            with open(lock_path, "a+", encoding="utf-8") as lock_handle:
+                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+
+    def _read_budget_file(self) -> int:
+        assert self.budget_file is not None
+        try:
+            raw = json.loads(self.budget_file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"Corrupt Pangram budget file {self.budget_file}: {exc}") from exc
+        if not isinstance(raw, dict):
+            raise RuntimeError(f"Corrupt Pangram budget file {self.budget_file}: expected JSON object")
+        used = raw.get("live_calls_used")
+        if isinstance(used, bool) or not isinstance(used, int) or used < 0:
+            raise RuntimeError(
+                f"Corrupt Pangram budget file {self.budget_file}: invalid live_calls_used={used!r}"
+            )
+        return used
+
+    def _sync_from_disk_locked(self) -> None:
+        if self.budget_file is not None and self.budget_file.exists():
+            self.live_calls_used = self._read_budget_file()
+
+    @property
+    def remaining(self) -> Optional[int]:
+        if self.max_calls is None:
+            return None
+        with self._locked():
+            self._sync_from_disk_locked()
+            return max(0, self.max_calls - self.live_calls_used)
+
+    def can_spend(self) -> bool:
+        if self.max_calls is None:
+            return True
+        with self._locked():
+            self._sync_from_disk_locked()
+            return self.live_calls_used < self.max_calls
+
+    def _persist(self) -> None:
+        if self.budget_file is None:
+            return
+        _write_json_atomic(
+            self.budget_file,
+            {
+                "live_calls_used": self.live_calls_used,
+                "updated_at_utc": _utc_now_iso(),
+            },
+        )
+
+    def acquire_slot(self) -> int:
+        with self._locked():
+            self._sync_from_disk_locked()
+            if self.max_calls is not None and self.live_calls_used >= self.max_calls:
+                raise PangramBudgetExceededError(
+                    f"Pangram live API call budget exhausted ({self.live_calls_used}/{self.max_calls})"
+                )
+            self.live_calls_used += 1
+            self._persist()
+            return self.live_calls_used
+
+
 def run_pangram_check(
     text: str,
     model: str = "default",
@@ -2498,8 +2845,56 @@ def run_pangram_check(
     env_path: Optional[Path] = None,
     poll_interval: float = 1.0,
     timeout_seconds: float = 120.0,
+    cache_dir: Optional[Path] = None,
+    use_cache: bool = False,
+    budget_tracker: Optional[PangramBudgetTracker] = None,
+    log_path: Optional[Path] = None,
+    mode: str = "full",
 ) -> Dict[str, Any]:
     """Submit text to Pangram v3 external API (opt-in only) and poll until completion."""
+    text_sha256, cache_key = compute_pangram_cache_key(text, model=model)
+    resolved_cache_dir = _resolve_pangram_cache_dir(cache_dir) if use_cache else None
+    wc = count_words(text)
+    cc = len(text)
+
+    if resolved_cache_dir is not None:
+        cached_resp = _read_pangram_cache(resolved_cache_dir, cache_key, text_sha256, model)
+        if cached_resp is not None:
+            if log_path is not None:
+                append_pangram_audit_log(
+                    log_path,
+                    event="cache_hit",
+                    mode=mode,
+                    model=model,
+                    text_sha256=text_sha256,
+                    word_count=wc,
+                    char_count=cc,
+                    cache_hit=True,
+                    live_call_made=False,
+                    budget_used=budget_tracker.live_calls_used if budget_tracker else None,
+                    budget_limit=budget_tracker.max_calls if budget_tracker else None,
+                )
+            return cached_resp
+
+    if budget_tracker is not None and not budget_tracker.can_spend():
+        if log_path is not None:
+            append_pangram_audit_log(
+                log_path,
+                event="budget_blocked",
+                mode=mode,
+                model=model,
+                text_sha256=text_sha256,
+                word_count=wc,
+                char_count=cc,
+                cache_hit=False,
+                live_call_made=False,
+                budget_used=budget_tracker.live_calls_used,
+                budget_limit=budget_tracker.max_calls,
+            )
+        raise PangramBudgetExceededError(
+            f"Pangram live API call budget exhausted ({budget_tracker.live_calls_used}/{budget_tracker.max_calls})"
+        )
+
     resolved_key = api_key.strip() if api_key else load_pangram_api_key(env_path=env_path)
     if not resolved_key:
         raise RuntimeError(
@@ -2522,57 +2917,254 @@ def run_pangram_check(
         },
         method="POST",
     )
+
+    if budget_tracker is not None:
+        try:
+            budget_tracker.acquire_slot()
+        except PangramBudgetExceededError:
+            if log_path is not None:
+                append_pangram_audit_log(
+                    log_path,
+                    event="budget_blocked",
+                    mode=mode,
+                    model=model,
+                    text_sha256=text_sha256,
+                    word_count=wc,
+                    char_count=cc,
+                    cache_hit=False,
+                    live_call_made=False,
+                    budget_used=budget_tracker.live_calls_used,
+                    budget_limit=budget_tracker.max_calls,
+                )
+            raise
+
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            submit_data = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"Pangram submit failed with HTTP {exc.code}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Pangram submit failed: {exc.reason}") from exc
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                submit_data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(f"Pangram submit failed with HTTP {exc.code}") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"Pangram submit failed: {exc.reason}") from exc
 
-    stage = submit_data.get("stage")
-    poll_data = submit_data
-    task_id = submit_data.get("task_id") or submit_data.get("id")
+        stage = submit_data.get("stage")
+        poll_data = submit_data
+        task_id = submit_data.get("task_id") or submit_data.get("id")
 
-    if stage != "STAGE_SUCCESS":
-        if not task_id:
-            raise RuntimeError(f"Pangram task submission did not return task_id (stage={stage})")
-        deadline = time.monotonic() + float(timeout_seconds)
-        task_url = f"{PANGRAM_TASK_ENDPOINT}/{task_id}"
-        while True:
-            if stage == "STAGE_FAILED":
-                err_msg = poll_data.get("error") or poll_data.get("message") or "STAGE_FAILED"
-                raise RuntimeError(f"Pangram task {task_id} failed: {err_msg}")
-            if stage == "STAGE_SUCCESS":
-                break
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"Pangram task {task_id} timed out after {timeout_seconds:.1f}s")
-            if poll_interval > 0:
-                time.sleep(poll_interval)
-            poll_req = urllib.request.Request(
-                task_url,
-                headers={"x-api-key": resolved_key},
-                method="GET",
+        if stage != "STAGE_SUCCESS":
+            if not task_id:
+                raise RuntimeError(f"Pangram task submission did not return task_id (stage={stage})")
+            deadline = time.monotonic() + float(timeout_seconds)
+            task_url = f"{PANGRAM_TASK_ENDPOINT}/{task_id}"
+            while True:
+                if stage == "STAGE_FAILED":
+                    err_msg = poll_data.get("error") or poll_data.get("message") or "STAGE_FAILED"
+                    raise RuntimeError(f"Pangram task {task_id} failed: {err_msg}")
+                if stage == "STAGE_SUCCESS":
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Pangram task {task_id} timed out after {timeout_seconds:.1f}s")
+                if poll_interval > 0:
+                    time.sleep(poll_interval)
+                poll_req = urllib.request.Request(
+                    task_url,
+                    headers={"x-api-key": resolved_key},
+                    method="GET",
+                )
+                try:
+                    with urllib.request.urlopen(poll_req, timeout=30) as resp:
+                        poll_data = json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as exc:
+                    raise RuntimeError(f"Pangram poll failed with HTTP {exc.code}") from exc
+                except urllib.error.URLError as exc:
+                    raise RuntimeError(f"Pangram poll failed: {exc.reason}") from exc
+                stage = poll_data.get("stage")
+
+        res = poll_data.get("result") if isinstance(poll_data.get("result"), dict) else poll_data
+        out = {
+            "headline": res.get("headline", poll_data.get("headline")),
+            "prediction": res.get("prediction", poll_data.get("prediction")),
+            "fraction_ai": res.get("fraction_ai", poll_data.get("fraction_ai")),
+            "fraction_ai_assisted": res.get("fraction_ai_assisted", poll_data.get("fraction_ai_assisted")),
+            "fraction_human": res.get("fraction_human", poll_data.get("fraction_human")),
+            "windows": res.get("windows", poll_data.get("windows", [])),
+            "version": res.get("version", poll_data.get("version", model)),
+        }
+    except Exception:
+        if log_path is not None:
+            append_pangram_audit_log(
+                log_path,
+                event="error",
+                mode=mode,
+                model=model,
+                text_sha256=text_sha256,
+                word_count=wc,
+                char_count=cc,
+                cache_hit=False,
+                live_call_made=True,
+                budget_used=budget_tracker.live_calls_used if budget_tracker else None,
+                budget_limit=budget_tracker.max_calls if budget_tracker else None,
             )
-            try:
-                with urllib.request.urlopen(poll_req, timeout=30) as resp:
-                    poll_data = json.loads(resp.read().decode("utf-8"))
-            except urllib.error.HTTPError as exc:
-                raise RuntimeError(f"Pangram poll failed with HTTP {exc.code}") from exc
-            except urllib.error.URLError as exc:
-                raise RuntimeError(f"Pangram poll failed: {exc.reason}") from exc
-            stage = poll_data.get("stage")
+        raise
 
-    res = poll_data.get("result") if isinstance(poll_data.get("result"), dict) else poll_data
-    return {
-        "headline": res.get("headline", poll_data.get("headline")),
-        "prediction": res.get("prediction", poll_data.get("prediction")),
-        "fraction_ai": res.get("fraction_ai", poll_data.get("fraction_ai")),
-        "fraction_ai_assisted": res.get("fraction_ai_assisted", poll_data.get("fraction_ai_assisted")),
-        "fraction_human": res.get("fraction_human", poll_data.get("fraction_human")),
-        "windows": res.get("windows", poll_data.get("windows", [])),
-        "version": res.get("version", poll_data.get("version", model)),
+    if resolved_cache_dir is not None:
+        try:
+            _write_pangram_cache(resolved_cache_dir, cache_key, text_sha256, model, out)
+        except OSError as exc:
+            print(f"Warning: failed to write Pangram cache ({resolved_cache_dir}): {exc}", file=sys.stderr)
+    if log_path is not None:
+        append_pangram_audit_log(
+            log_path,
+            event="live_call",
+            mode=mode,
+            model=model,
+            text_sha256=text_sha256,
+            word_count=wc,
+            char_count=cc,
+            cache_hit=False,
+            live_call_made=True,
+            budget_used=budget_tracker.live_calls_used if budget_tracker else None,
+            budget_limit=budget_tracker.max_calls if budget_tracker else None,
+        )
+    return out
+
+
+_REAL_RUN_PANGRAM_CHECK = run_pangram_check
+
+
+def execute_pangram_request(
+    text: str,
+    model: str = "default",
+    *,
+    cache_dir: Optional[Path] = DEFAULT_PANGRAM_CACHE_DIR,
+    use_cache: bool = True,
+    budget_tracker: Optional[PangramBudgetTracker] = None,
+    log_path: Optional[Path] = DEFAULT_PANGRAM_LOG_PATH,
+    mode: str = "full",
+    runner: Optional[Any] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Execute a cache-first, budget-capped, audit-logged Pangram check."""
+    text_sha256, cache_key = compute_pangram_cache_key(text, model=model)
+    resolved_cache_dir = _resolve_pangram_cache_dir(cache_dir) if use_cache else None
+    wc = count_words(text)
+    cc = len(text)
+
+    if resolved_cache_dir is not None:
+        cached_resp = _read_pangram_cache(resolved_cache_dir, cache_key, text_sha256, model)
+        if cached_resp is not None:
+            append_pangram_audit_log(
+                log_path,
+                event="cache_hit",
+                mode=mode,
+                model=model,
+                text_sha256=text_sha256,
+                word_count=wc,
+                char_count=cc,
+                cache_hit=True,
+                live_call_made=False,
+                budget_used=budget_tracker.live_calls_used if budget_tracker else None,
+                budget_limit=budget_tracker.max_calls if budget_tracker else None,
+            )
+            return cached_resp, {
+                "cached": True,
+                "live_call_made": False,
+                "text_sha256": text_sha256,
+                "cache_key": cache_key,
+                "budget_used": budget_tracker.live_calls_used if budget_tracker else None,
+                "budget_limit": budget_tracker.max_calls if budget_tracker else None,
+            }
+
+    if budget_tracker is not None and not budget_tracker.can_spend():
+        append_pangram_audit_log(
+            log_path,
+            event="budget_blocked",
+            mode=mode,
+            model=model,
+            text_sha256=text_sha256,
+            word_count=wc,
+            char_count=cc,
+            cache_hit=False,
+            live_call_made=False,
+            budget_used=budget_tracker.live_calls_used,
+            budget_limit=budget_tracker.max_calls,
+        )
+        raise PangramBudgetExceededError(
+            f"Pangram live API call budget exhausted ({budget_tracker.live_calls_used}/{budget_tracker.max_calls})"
+        )
+
+    call_fn = runner if runner is not None else run_pangram_check
+    if call_fn is _REAL_RUN_PANGRAM_CHECK:
+        load_pangram_api_key()
+
+    if budget_tracker is not None:
+        try:
+            budget_tracker.acquire_slot()
+        except PangramBudgetExceededError:
+            append_pangram_audit_log(
+                log_path,
+                event="budget_blocked",
+                mode=mode,
+                model=model,
+                text_sha256=text_sha256,
+                word_count=wc,
+                char_count=cc,
+                cache_hit=False,
+                live_call_made=False,
+                budget_used=budget_tracker.live_calls_used,
+                budget_limit=budget_tracker.max_calls,
+            )
+            raise
+
+    try:
+        out = call_fn(text, model=model)
+    except Exception:
+        append_pangram_audit_log(
+            log_path,
+            event="error",
+            mode=mode,
+            model=model,
+            text_sha256=text_sha256,
+            word_count=wc,
+            char_count=cc,
+            cache_hit=False,
+            live_call_made=True,
+            budget_used=budget_tracker.live_calls_used if budget_tracker else None,
+            budget_limit=budget_tracker.max_calls if budget_tracker else None,
+        )
+        raise
+
+    cache_write_error: Optional[str] = None
+    if resolved_cache_dir is not None:
+        try:
+            _write_pangram_cache(resolved_cache_dir, cache_key, text_sha256, model, out)
+        except OSError as exc:
+            cache_write_error = str(exc)
+            print(f"Warning: failed to write Pangram cache ({resolved_cache_dir}): {exc}", file=sys.stderr)
+
+    append_pangram_audit_log(
+        log_path,
+        event="live_call",
+        mode=mode,
+        model=model,
+        text_sha256=text_sha256,
+        word_count=wc,
+        char_count=cc,
+        cache_hit=False,
+        live_call_made=True,
+        budget_used=budget_tracker.live_calls_used if budget_tracker else None,
+        budget_limit=budget_tracker.max_calls if budget_tracker else None,
+    )
+    meta: Dict[str, Any] = {
+        "cached": False,
+        "live_call_made": True,
+        "text_sha256": text_sha256,
+        "cache_key": cache_key,
+        "budget_used": budget_tracker.live_calls_used if budget_tracker else None,
+        "budget_limit": budget_tracker.max_calls if budget_tracker else None,
     }
+    if cache_write_error is not None:
+        meta["cache_write_error"] = cache_write_error
+    return out, meta
 
 
 def _classifier_verdict(ai_prob: float, threshold: float = DEFAULT_CLASSIFIER_THRESHOLD) -> str:
@@ -2728,6 +3320,7 @@ def _rank_key(
     doc = entry["document"]
     risk = float(doc.get("ai_risk_score") or 0.0)
     ai_rev_risk = float(doc.get("ai_revised_risk") or 0.0)
+    pg_align_risk = float(doc.get("pangram_alignment_risk") or 0.0)
     ppl = doc.get("ppl")
     sweet_max = float(
         (thresholds or DEFAULT_THRESHOLDS).get("sweet_spot_ppl_max", DEFAULT_THRESHOLDS["sweet_spot_ppl_max"])
@@ -2766,7 +3359,7 @@ def _rank_key(
         effective_tell_penalty = tell_penalty if pass_tier == 0 else 0.0
         effective_style_penalty = style_penalty if pass_tier == 0 else 0.0
         combined_score = round(
-            risk + 50.0 * float(cls_prob) + 15.0 * overcook_penalty + 2.0 * effective_tell_penalty + 8.0 * effective_style_penalty + 0.15 * ai_rev_risk,
+            risk + 50.0 * float(cls_prob) + 15.0 * overcook_penalty + 2.0 * effective_tell_penalty + 8.0 * effective_style_penalty + 0.15 * ai_rev_risk + 0.15 * pg_align_risk,
             3,
         )
         return (is_gib, pass_tier, not_cooled, combined_score, overcook_penalty, effective_tell_penalty, effective_style_penalty, risk, neg_bino)
@@ -2778,7 +3371,7 @@ def _rank_key(
         overcook_penalty = 0.0
     effective_tell_penalty = tell_penalty if not_pass == 0 else 0.0
     effective_style_penalty = style_penalty if not_pass == 0 else 0.0
-    return (is_gib, not_pass, not_cooled, overcook_penalty, effective_tell_penalty, effective_style_penalty, round(risk + 0.15 * ai_rev_risk, 3), neg_bino)
+    return (is_gib, not_pass, not_cooled, overcook_penalty, effective_tell_penalty, effective_style_penalty, round(risk + 0.15 * ai_rev_risk + 0.15 * pg_align_risk, 3), neg_bino)
 
 
 def format_score_human(report: Dict[str, Any], label: str) -> str:
@@ -2804,13 +3397,52 @@ def format_score_human(report: Dict[str, Any], label: str) -> str:
         )
     if report.get("stylometric_distance"):
         lines.append(f"Stylometric distance ({report['stylometric_distance']['summary']})")
-    if report.get("pangram"):
-        pg = report["pangram"]
-        lines.append(
-            f"Pangram [{pg.get('version', 'default')}]: {pg.get('prediction')} "
-            f"(ai={pg.get('fraction_ai')}, assisted={pg.get('fraction_ai_assisted')}, "
-            f"human={pg.get('fraction_human')}, headline={pg.get('headline')})"
-        )
+    if report.get("pangram") or report.get("pangram_meta"):
+        pg = report.get("pangram")
+        pg_meta = report.get("pangram_meta") or {}
+        if isinstance(pg, dict) and pg.get("mode") == "targeted":
+            skip_str = f", skipped={pg.get('skipped_reason')}" if pg.get("skipped_reason") else ""
+            lines.append(
+                f"Pangram [targeted/{pg.get('scope', 'auto')}, {pg.get('model', 'default')}]: "
+                f"cache_hits={pg.get('cache_hits', 0)}, live_calls={pg.get('live_calls_made', 0)}, "
+                f"budget={pg.get('budget_used')}/{pg.get('budget_limit')}, "
+                f"exhausted={pg.get('budget_exhausted', False)}{skip_str}"
+            )
+            for seg in pg.get("probed_segments") or []:
+                t_type = seg.get("target_type", "segment")
+                if t_type == "paragraph":
+                    id_str = f"P{seg.get('paragraph_id')}"
+                else:
+                    id_str = f"W{seg.get('window_id')} P{seg.get('paragraph_ids', [])}"
+                if seg.get("status") == "ok" and isinstance(seg.get("result"), dict):
+                    sres = seg["result"]
+                    src_tag = "cached" if seg.get("cached") else "live"
+                    lines.append(
+                        f"  Pangram {id_str} ({src_tag}, {seg.get('word_count', 0)}w): "
+                        f"{sres.get('prediction')} (ai={sres.get('fraction_ai')}, "
+                        f"human={sres.get('fraction_human')})"
+                    )
+                else:
+                    lines.append(
+                        f"  Pangram {id_str} ({seg.get('status')}, {seg.get('word_count', 0)}w)"
+                    )
+        elif isinstance(pg, dict):
+            extra_meta = ""
+            if pg_meta:
+                extra_meta = (
+                    f", cached={pg_meta.get('cached')}, "
+                    f"budget={pg_meta.get('budget_used')}/{pg_meta.get('budget_limit')}"
+                )
+            lines.append(
+                f"Pangram [{pg.get('version', 'default')}]: {pg.get('prediction')} "
+                f"(ai={pg.get('fraction_ai')}, assisted={pg.get('fraction_ai_assisted')}, "
+                f"human={pg.get('fraction_human')}, headline={pg.get('headline')}{extra_meta})"
+            )
+        elif pg_meta.get("budget_exhausted"):
+            lines.append(
+                f"Pangram [{pg_meta.get('mode', 'full')}]: budget_blocked "
+                f"(budget={pg_meta.get('budget_used')}/{pg_meta.get('budget_limit')})"
+            )
     if report.get("cross_check"):
         cc = report["cross_check"]
         sanity_str = ""
@@ -2871,6 +3503,11 @@ def format_score_human(report: Dict[str, Any], label: str) -> str:
                 f"       sweet_spot_warning: ppl={p['ppl']} exceeds human sweet-spot ceiling "
                 f"({report['thresholds'].get('sweet_spot_ppl_max', DEFAULT_THRESHOLDS['sweet_spot_ppl_max'])}); avoid over-cooking prose"
             )
+        if p.get("amber_warning"):
+            lines.append(
+                f"       amber_warning: ai_revised_risk={p.get('ai_revised_risk', 0.0):.1f} "
+                f"(pangram_align={p.get('pangram_alignment_risk', 0.0):.1f}) in Pangram amber zone; target < 35.0"
+            )
         if p.get("lexical_tells"):
             lines.append(f"       lexical_tells: {', '.join(p['lexical_tells'])}")
         if p.get("echo_overlap_with_prev", 0.0) > 0.15:
@@ -2913,6 +3550,33 @@ def format_compare_human(result: Dict[str, Any]) -> str:
             f"Cross-Check Sample Sanity: sample_ai_prob={ccs['sample_ai_prob']:.4f} "
             f"(sample_fpr_warning={ccs['sample_fpr_warning']}, trusted={ccs['cross_check_trusted']})"
         )
+    if result.get("pangram") or result.get("pangram_meta"):
+        pg = result.get("pangram") or {}
+        pg_meta = result.get("pangram_meta") or {}
+        if pg.get("mode") == "targeted":
+            skip_str = f", skipped={pg.get('skipped_reason')}" if pg.get("skipped_reason") else ""
+            rec_res = pg.get("recommended")
+            rec_str = (
+                f"ai={rec_res.get('fraction_ai')}, human={rec_res.get('fraction_human')}"
+                if isinstance(rec_res, dict)
+                else f"status={pg.get('status', 'none')}"
+            )
+            lines.append(
+                f"Pangram [targeted, {pg.get('model', 'default')}]: recommended={pg.get('recommended_path') or 'None'} "
+                f"({rec_str}, cached={pg.get('cached', False)}, "
+                f"budget={pg.get('budget_used')}/{pg.get('budget_limit')}, "
+                f"exhausted={pg.get('budget_exhausted', False)}{skip_str})"
+            )
+        elif isinstance(pg, dict) and pg:
+            orig_pg = pg.get("original")
+            rec_pg = pg.get("recommended")
+            orig_s = f"ai={orig_pg.get('fraction_ai')}" if isinstance(orig_pg, dict) else "none"
+            rec_s = f"ai={rec_pg.get('fraction_ai')}" if isinstance(rec_pg, dict) else "none"
+            lines.append(
+                f"Pangram [full]: orig=({orig_s}), recommended=({rec_s}), "
+                f"budget={pg_meta.get('budget_used')}/{pg_meta.get('budget_limit')}, "
+                f"exhausted={pg_meta.get('budget_exhausted', False)}"
+            )
     ctx = result.get("context") or {}
     if ctx.get("mode") == "doc_paragraph":
         lines.append(
@@ -2972,6 +3636,12 @@ def format_compare_human(result: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+class _TrackExplicitAction(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, f"_explicit_{self.dest}", True)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ai_detector.py",
@@ -2991,6 +3661,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
             type=str,
             default=None,
             help="Optional JSON calibration file with `thresholds` and/or `priors` overrides.",
+        )
+        sp.add_argument(
+            "--calibration-profile",
+            type=str,
+            choices=("default", "pangram"),
+            default="default",
+            help="Baseline calibration profile ('default' or stricter 'pangram'; overridable by --calibration-file / --sample).",
         )
         sp.add_argument(
             "--preset",
@@ -3029,13 +3706,47 @@ def build_arg_parser() -> argparse.ArgumentParser:
         sp.add_argument(
             "--pangram",
             action="store_true",
-            help="Optional opt-in check via Pangram API (requires PANGRAM_API_KEY in env or ~/.config/gan-humanizer/.env).",
+            help="Optional full-document opt-in check via Pangram API (reserve for final verification).",
+        )
+        sp.add_argument(
+            "--pangram-probe",
+            action="store_true",
+            help="Cost-aware targeted Pangram probe of locally flagged hot paragraphs/windows only.",
         )
         sp.add_argument(
             "--pangram-model",
             type=str,
             default="default",
-            help="Pangram model identifier when --pangram is active (default: default).",
+            help="Pangram model identifier when --pangram or --pangram-probe is active (default: default).",
+        )
+        sp.add_argument(
+            "--pangram-budget",
+            type=int,
+            default=DEFAULT_PANGRAM_BUDGET,
+            help=f"Maximum live Pangram API calls permitted (default: {DEFAULT_PANGRAM_BUDGET}; 0 = cache-only).",
+        )
+        sp.add_argument(
+            "--pangram-budget-file",
+            type=str,
+            default=None,
+            help="Optional JSON file persisting live Pangram call count across invocations.",
+        )
+        sp.add_argument(
+            "--pangram-cache-dir",
+            type=str,
+            default=None,
+            help=f"Directory for SHA-256 Pangram response cache (default: {DEFAULT_PANGRAM_CACHE_DIR}).",
+        )
+        sp.add_argument(
+            "--pangram-log-file",
+            type=str,
+            default=None,
+            help=f"JSONL path for privacy-safe Pangram metadata audit log (default: {DEFAULT_PANGRAM_LOG_PATH}).",
+        )
+        sp.add_argument(
+            "--no-pangram-cache",
+            action="store_true",
+            help="Disable SHA-256 disk caching for Pangram requests.",
         )
         sp.add_argument(
             "--json",
@@ -3067,6 +3778,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=2,
         help="Sliding window stride in sentences (default: 2).",
+    )
+    p_score.add_argument(
+        "--pangram-scope",
+        type=str,
+        choices=("auto", "paragraph", "window"),
+        default="auto",
+        action=_TrackExplicitAction,
+        help="Targeted --pangram-probe selection scope: auto (default), paragraph, or window.",
+    )
+    p_score.add_argument(
+        "--pangram-targets",
+        type=str,
+        default=None,
+        help="Comma-separated 1-indexed prose paragraph IDs to probe with --pangram-probe.",
+    )
+    p_score.add_argument(
+        "--pangram-max-targets",
+        type=int,
+        default=3,
+        action=_TrackExplicitAction,
+        help="Maximum segments to probe in --pangram-probe mode (default: 3).",
     )
     p_score.add_argument(
         "--cross-check",
@@ -3155,9 +3887,203 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _parse_pangram_targets(raw: Optional[str], parser: argparse.ArgumentParser) -> Optional[List[int]]:
+    if raw is None:
+        return None
+    parts = [p.strip() for p in raw.split(",")]
+    if not parts or any(not p for p in parts):
+        parser.error("--pangram-targets must be a comma-separated list of positive integers.")
+    deduped: List[int] = []
+    seen: set[int] = set()
+    for part in parts:
+        try:
+            pid = int(part)
+        except ValueError:
+            parser.error(f"Invalid paragraph ID in --pangram-targets: {part!r}")
+        if pid < 1:
+            parser.error(f"Paragraph IDs in --pangram-targets must be >= 1 (got {pid}).")
+        if pid not in seen:
+            seen.add(pid)
+            deduped.append(pid)
+    return deduped
+
+
+def _extract_window_span_text(text: str, window: Dict[str, Any], para_text_map: Dict[int, str]) -> str:
+    cr = window.get("char_range")
+    if isinstance(cr, (list, tuple)) and len(cr) == 2:
+        s_pos, e_pos = int(cr[0]), int(cr[1])
+        if 0 <= s_pos < e_pos <= len(text):
+            return text[s_pos:e_pos]
+    sr = window.get("sentence_range")
+    if isinstance(sr, (list, tuple)) and len(sr) == 2:
+        s_start, s_end = int(sr[0]), int(sr[1])
+        all_sents: List[SpanRecord] = []
+        for p in split_paragraphs(text):
+            if p.is_prose:
+                all_sents.extend(split_sentences(p.text, base_offset=p.start_char))
+        if 1 <= s_start <= s_end <= len(all_sents):
+            return text[all_sents[s_start - 1].start_char : all_sents[s_end - 1].end_char]
+    pids = [int(pid) for pid in (window.get("paragraph_ids") or []) if int(pid) in para_text_map]
+    return "\n\n".join(para_text_map[pid] for pid in pids)
+
+
+def _select_probe_targets(
+    text: str,
+    report: Dict[str, Any],
+    *,
+    scope: str,
+    explicit_targets: Optional[List[int]],
+    max_targets: int,
+    max_targets_explicit: bool,
+    parser: argparse.ArgumentParser,
+) -> List[Dict[str, Any]]:
+    raw_paras = split_paragraphs(text)
+    para_text_map: Dict[int, str] = {p.index: p.text for p in raw_paras}
+    para_reports = list(report.get("paragraphs") or [])
+    para_by_id: Dict[int, Dict[str, Any]] = {int(p["paragraph_id"]): p for p in para_reports if "paragraph_id" in p}
+    window_reports = list(report.get("sliding_windows") or [])
+
+    if explicit_targets is not None:
+        selected_paras: List[Dict[str, Any]] = []
+        for pid in explicit_targets:
+            p_rep = para_by_id.get(pid)
+            if p_rep is None:
+                parser.error(f"--pangram-targets paragraph {pid} is out of range (valid IDs: {sorted(para_by_id)}).")
+            if not p_rep.get("is_prose", True) or p_rep.get("verdict") == "SKIP":
+                parser.error(f"--pangram-targets paragraph {pid} is non-prose or SKIP and cannot be probed.")
+            seg_text = para_text_map.get(pid, "")
+            if not seg_text.strip():
+                parser.error(f"--pangram-targets paragraph {pid} has empty text.")
+            selected_paras.append(
+                {
+                    "target_type": "paragraph",
+                    "paragraph_id": pid,
+                    "window_id": None,
+                    "paragraph_ids": [pid],
+                    "text": seg_text,
+                }
+            )
+        if max_targets_explicit:
+            return selected_paras[:max_targets]
+        return selected_paras
+
+    def _select_paragraph_targets() -> List[Dict[str, Any]]:
+        hot_ids = set(int(x) for x in (report.get("hot_paragraphs") or []))
+        hot_cands = [
+            p for p in para_reports
+            if p.get("is_prose", True)
+            and p.get("verdict") != "SKIP"
+            and (int(p["paragraph_id"]) in hot_ids or p.get("verdict") in ("REJECT_AI", "REJECT_GIBBERISH"))
+        ]
+        if hot_cands:
+            chosen = sorted(hot_cands, key=lambda p: (-float(p.get("ai_risk_score") or 0.0), int(p["paragraph_id"])))
+        else:
+            amber_cands = [
+                p for p in para_reports
+                if p.get("is_prose", True)
+                and p.get("verdict") != "SKIP"
+                and (bool(p.get("amber_warning")) or bool(p.get("sweet_spot_warning")))
+            ]
+            chosen = sorted(amber_cands, key=lambda p: (-float(p.get("ai_risk_score") or 0.0), int(p["paragraph_id"])))
+        out: List[Dict[str, Any]] = []
+        for p in chosen[:max_targets]:
+            pid = int(p["paragraph_id"])
+            seg_text = para_text_map.get(pid, "")
+            if seg_text.strip():
+                out.append(
+                    {
+                        "target_type": "paragraph",
+                        "paragraph_id": pid,
+                        "window_id": None,
+                        "paragraph_ids": [pid],
+                        "text": seg_text,
+                    }
+                )
+        return out
+
+    def _select_window_targets() -> List[Dict[str, Any]]:
+        flagged_w_ids = set(int(x) for x in (report.get("flagged_windows") or []))
+        flagged_cands = [
+            w for w in window_reports
+            if w.get("verdict") != "SKIP"
+            and (int(w["window_id"]) in flagged_w_ids or w.get("verdict") in ("REJECT_AI", "REJECT_GIBBERISH"))
+        ]
+        if flagged_cands:
+            chosen = sorted(flagged_cands, key=lambda w: (-float(w.get("ai_risk_score") or 0.0), int(w["window_id"])))
+        else:
+            amber_w_cands = [
+                w for w in window_reports
+                if w.get("verdict") != "SKIP" and float(w.get("ai_revised_risk") or 0.0) >= 42.0
+            ]
+            chosen = sorted(amber_w_cands, key=lambda w: (-float(w.get("ai_risk_score") or 0.0), int(w["window_id"])))
+        out: List[Dict[str, Any]] = []
+        for w in chosen[:max_targets]:
+            wid = int(w["window_id"])
+            seg_text = _extract_window_span_text(text, w, para_text_map)
+            if seg_text.strip():
+                out.append(
+                    {
+                        "target_type": "window",
+                        "paragraph_id": None,
+                        "window_id": wid,
+                        "paragraph_ids": [int(pid) for pid in (w.get("paragraph_ids") or [])],
+                        "text": seg_text,
+                    }
+                )
+        return out
+
+    if scope == "paragraph":
+        return _select_paragraph_targets()
+    if scope == "window":
+        return _select_window_targets()
+
+    # auto: hot_paragraphs -> flagged_windows -> amber/sweet_spot paragraphs
+    hot_ids = set(int(x) for x in (report.get("hot_paragraphs") or []))
+    if hot_ids or any(p.get("verdict") in ("REJECT_AI", "REJECT_GIBBERISH") for p in para_reports):
+        return _select_paragraph_targets()
+    flagged_w_ids = set(int(x) for x in (report.get("flagged_windows") or []))
+    if flagged_w_ids or any(w.get("verdict") in ("REJECT_AI", "REJECT_GIBBERISH") for w in window_reports):
+        return _select_window_targets()
+    return _select_paragraph_targets()
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+
+    if args.pangram_budget < 0:
+        parser.error("--pangram-budget must be >= 0.")
+    if args.pangram and args.pangram_probe:
+        parser.error("Use either --pangram OR --pangram-probe, not both.")
+
+    explicit_targets: Optional[List[int]] = None
+    if args.command == "score":
+        if args.pangram_max_targets < 1:
+            parser.error("--pangram-max-targets must be >= 1.")
+        if not args.pangram_probe and (
+            args.pangram_targets is not None
+            or getattr(args, "_explicit_pangram_scope", False)
+            or getattr(args, "_explicit_pangram_max_targets", False)
+        ):
+            parser.error(
+                "--pangram-targets, --pangram-scope, and --pangram-max-targets can only be used with --pangram-probe."
+            )
+        explicit_targets = _parse_pangram_targets(args.pangram_targets, parser)
+
+    pangram_active = bool(args.pangram or args.pangram_probe)
+    pangram_cache_dir = _resolve_pangram_cache_dir(
+        Path(args.pangram_cache_dir) if args.pangram_cache_dir else DEFAULT_PANGRAM_CACHE_DIR
+    )
+    pangram_log_path = _resolve_pangram_log_path(
+        Path(args.pangram_log_file) if args.pangram_log_file else DEFAULT_PANGRAM_LOG_PATH
+    )
+    pangram_use_cache = not bool(args.no_pangram_cache)
+    budget_tracker: Optional[PangramBudgetTracker] = None
+    if pangram_active:
+        budget_tracker = PangramBudgetTracker(
+            max_calls=args.pangram_budget,
+            budget_file=Path(args.pangram_budget_file) if args.pangram_budget_file else None,
+        )
 
     # Resolve performer & observer models from --preset with explicit --model/--observer-model overrides
     preset_perf, preset_obs = MODEL_PRESETS[args.preset]
@@ -3186,8 +4112,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sample_baseline: Optional[Dict[str, Any]] = None
     sample_text: Optional[str] = None
     sample_style: Optional[Dict[str, Any]] = None
-    thresholds = dict(DEFAULT_THRESHOLDS)
-    priors = dict(DEFAULT_AI_REVISED_PRIORS)
+    thresholds, priors = resolve_calibration_profile(args.calibration_profile)
 
     if args.calibration_file:
         cal_thresh, cal_priors = load_calibration_file(args.calibration_file)
@@ -3243,16 +4168,176 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             report["cross_check"] = None
 
+        exit_code = 0
         if args.pangram:
-            report["pangram"] = run_pangram_check(text, model=args.pangram_model)
+            assert budget_tracker is not None
+            try:
+                pg_res, pg_meta = execute_pangram_request(
+                    text,
+                    model=args.pangram_model,
+                    cache_dir=pangram_cache_dir,
+                    use_cache=pangram_use_cache,
+                    budget_tracker=budget_tracker,
+                    log_path=pangram_log_path,
+                    mode="full",
+                )
+                report["pangram"] = pg_res
+                report["pangram_meta"] = {
+                    "mode": "full",
+                    "status": "ok",
+                    "cached": bool(pg_meta["cached"]),
+                    "live_calls_made": 0 if pg_meta["cached"] else 1,
+                    "budget_used": budget_tracker.live_calls_used,
+                    "budget_limit": budget_tracker.max_calls,
+                    "budget_exhausted": False,
+                }
+            except PangramBudgetExceededError:
+                report["pangram"] = None
+                report["pangram_meta"] = {
+                    "mode": "full",
+                    "status": "budget_blocked",
+                    "cached": False,
+                    "live_calls_made": 0,
+                    "budget_used": budget_tracker.live_calls_used,
+                    "budget_limit": budget_tracker.max_calls,
+                    "budget_exhausted": True,
+                }
+                exit_code = 2
+        elif args.pangram_probe:
+            assert budget_tracker is not None
+            targets = _select_probe_targets(
+                text,
+                report,
+                scope=args.pangram_scope,
+                explicit_targets=explicit_targets,
+                max_targets=args.pangram_max_targets,
+                max_targets_explicit=bool(getattr(args, "_explicit_pangram_max_targets", False)),
+                parser=parser,
+            )
+            if not targets:
+                report["pangram"] = {
+                    "mode": "targeted",
+                    "scope": args.pangram_scope,
+                    "model": args.pangram_model,
+                    "targets": [],
+                    "probed_segments": [],
+                    "skipped_reason": "no_flagged_segments",
+                    "cache_hits": 0,
+                    "live_calls_made": 0,
+                    "budget_used": budget_tracker.live_calls_used,
+                    "budget_limit": budget_tracker.max_calls,
+                    "budget_exhausted": False,
+                }
+                report["pangram_meta"] = {
+                    "mode": "targeted",
+                    "scope": args.pangram_scope,
+                    "status": "skipped",
+                    "skipped_reason": "no_flagged_segments",
+                    "cache_hits": 0,
+                    "live_calls_made": 0,
+                    "budget_used": budget_tracker.live_calls_used,
+                    "budget_limit": budget_tracker.max_calls,
+                    "budget_exhausted": False,
+                }
+            else:
+                probed_segments: List[Dict[str, Any]] = []
+                cache_hits = 0
+                live_calls_made = 0
+                budget_exhausted = False
+                for tgt in targets:
+                    seg_text = tgt["text"]
+                    seg_sha, _ = compute_pangram_cache_key(seg_text, model=args.pangram_model)
+                    seg_wc = count_words(seg_text)
+                    try:
+                        seg_res, seg_meta = execute_pangram_request(
+                            seg_text,
+                            model=args.pangram_model,
+                            cache_dir=pangram_cache_dir,
+                            use_cache=pangram_use_cache,
+                            budget_tracker=budget_tracker,
+                            log_path=pangram_log_path,
+                            mode="targeted",
+                        )
+                        if seg_meta["cached"]:
+                            cache_hits += 1
+                        else:
+                            live_calls_made += 1
+                        probed_segments.append(
+                            {
+                                "target_type": tgt["target_type"],
+                                "paragraph_id": tgt["paragraph_id"],
+                                "window_id": tgt["window_id"],
+                                "paragraph_ids": tgt["paragraph_ids"],
+                                "text_sha256": seg_sha,
+                                "word_count": seg_wc,
+                                "status": "ok",
+                                "cached": bool(seg_meta["cached"]),
+                                "result": seg_res,
+                            }
+                        )
+                    except PangramBudgetExceededError:
+                        budget_exhausted = True
+                        probed_segments.append(
+                            {
+                                "target_type": tgt["target_type"],
+                                "paragraph_id": tgt["paragraph_id"],
+                                "window_id": tgt["window_id"],
+                                "paragraph_ids": tgt["paragraph_ids"],
+                                "text_sha256": seg_sha,
+                                "word_count": seg_wc,
+                                "status": "budget_blocked",
+                                "cached": False,
+                                "result": None,
+                            }
+                        )
+                        break
+
+                ok_count = sum(1 for seg in probed_segments if seg["status"] == "ok")
+                target_refs = [
+                    {
+                        "target_type": t["target_type"],
+                        "paragraph_id": t["paragraph_id"],
+                        "window_id": t["window_id"],
+                        "paragraph_ids": t["paragraph_ids"],
+                    }
+                    for t in targets
+                ]
+                status_str = "ok"
+                if budget_exhausted:
+                    status_str = "partial_budget_blocked" if ok_count > 0 else "budget_blocked"
+                    if ok_count == 0:
+                        exit_code = 2
+                report["pangram"] = {
+                    "mode": "targeted",
+                    "scope": args.pangram_scope,
+                    "model": args.pangram_model,
+                    "targets": target_refs,
+                    "probed_segments": probed_segments,
+                    "cache_hits": cache_hits,
+                    "live_calls_made": live_calls_made,
+                    "budget_used": budget_tracker.live_calls_used,
+                    "budget_limit": budget_tracker.max_calls,
+                    "budget_exhausted": budget_exhausted,
+                }
+                report["pangram_meta"] = {
+                    "mode": "targeted",
+                    "scope": args.pangram_scope,
+                    "status": status_str,
+                    "cache_hits": cache_hits,
+                    "live_calls_made": live_calls_made,
+                    "budget_used": budget_tracker.live_calls_used,
+                    "budget_limit": budget_tracker.max_calls,
+                    "budget_exhausted": budget_exhausted,
+                }
         else:
             report["pangram"] = None
+            report["pangram_meta"] = None
 
         if args.json:
             print(json.dumps(report, indent=2, ensure_ascii=False))
         else:
             print(format_score_human(report, label=target_path))
-        return 0
+        return exit_code
 
     if args.command == "compare":
         t0 = time.perf_counter()
@@ -3528,18 +4613,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "stylometric_distance": stylometric_distance,
             "cross_check_meta": cross_check_meta,
             "cross_check_sample_sanity": cross_check_sample_sanity,
-            "pangram": (
-                {
-                    "original": run_pangram_check(orig_text, model=args.pangram_model),
-                    "recommended": (
-                        run_pangram_check(candidate_texts[recommended], model=args.pangram_model)
-                        if recommended and recommended in candidate_texts
-                        else None
-                    ),
-                }
-                if args.pangram
-                else None
-            ),
+            "pangram": None,
+            "pangram_meta": None,
             "context": context_info,
             "original": orig_entry,
             "ranking": ranking,
@@ -3548,11 +4623,159 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "cooled": top_cooled,
         }
 
+        exit_code = 0
+        if args.pangram:
+            assert budget_tracker is not None
+            cache_hits = 0
+            live_calls_made = 0
+            budget_exhausted = False
+            orig_pg: Optional[Dict[str, Any]] = None
+            rec_pg: Optional[Dict[str, Any]] = None
+            try:
+                orig_pg, orig_meta = execute_pangram_request(
+                    orig_text,
+                    model=args.pangram_model,
+                    cache_dir=pangram_cache_dir,
+                    use_cache=pangram_use_cache,
+                    budget_tracker=budget_tracker,
+                    log_path=pangram_log_path,
+                    mode="compare",
+                )
+                if orig_meta["cached"]:
+                    cache_hits += 1
+                else:
+                    live_calls_made += 1
+                if recommended and recommended in candidate_texts:
+                    rec_pg, rec_meta = execute_pangram_request(
+                        candidate_texts[recommended],
+                        model=args.pangram_model,
+                        cache_dir=pangram_cache_dir,
+                        use_cache=pangram_use_cache,
+                        budget_tracker=budget_tracker,
+                        log_path=pangram_log_path,
+                        mode="compare",
+                    )
+                    if rec_meta["cached"]:
+                        cache_hits += 1
+                    else:
+                        live_calls_made += 1
+            except PangramBudgetExceededError:
+                budget_exhausted = True
+
+            pg_payload: Dict[str, Any] = {
+                "original": orig_pg,
+                "recommended": rec_pg,
+            }
+            if budget_exhausted:
+                if orig_pg is None:
+                    pg_status = "budget_blocked"
+                    pg_payload["status"] = "budget_blocked"
+                    exit_code = 2
+                else:
+                    pg_status = "partial_budget_blocked"
+                    pg_payload["status"] = "partial_budget_blocked"
+            else:
+                pg_status = "ok"
+            result["pangram"] = pg_payload
+            result["pangram_meta"] = {
+                "mode": "full",
+                "status": pg_status,
+                "cache_hits": cache_hits,
+                "live_calls_made": live_calls_made,
+                "budget_used": budget_tracker.live_calls_used,
+                "budget_limit": budget_tracker.max_calls,
+                "budget_exhausted": budget_exhausted,
+            }
+        elif args.pangram_probe:
+            assert budget_tracker is not None
+            if not recommended or recommended not in candidate_texts:
+                result["pangram"] = {
+                    "mode": "targeted",
+                    "model": args.pangram_model,
+                    "recommended": None,
+                    "skipped_reason": "no_cooled_recommended_candidate",
+                    "cache_hits": 0,
+                    "live_calls_made": 0,
+                    "budget_used": budget_tracker.live_calls_used,
+                    "budget_limit": budget_tracker.max_calls,
+                    "budget_exhausted": False,
+                }
+                result["pangram_meta"] = {
+                    "mode": "targeted",
+                    "status": "skipped",
+                    "skipped_reason": "no_cooled_recommended_candidate",
+                    "cache_hits": 0,
+                    "live_calls_made": 0,
+                    "budget_used": budget_tracker.live_calls_used,
+                    "budget_limit": budget_tracker.max_calls,
+                    "budget_exhausted": False,
+                }
+            else:
+                try:
+                    rec_res, rec_meta = execute_pangram_request(
+                        candidate_texts[recommended],
+                        model=args.pangram_model,
+                        cache_dir=pangram_cache_dir,
+                        use_cache=pangram_use_cache,
+                        budget_tracker=budget_tracker,
+                        log_path=pangram_log_path,
+                        mode="targeted",
+                    )
+                    is_cached = bool(rec_meta["cached"])
+                    result["pangram"] = {
+                        "mode": "targeted",
+                        "model": args.pangram_model,
+                        "recommended": rec_res,
+                        "recommended_path": recommended,
+                        "status": "ok",
+                        "cached": is_cached,
+                        "cache_hits": 1 if is_cached else 0,
+                        "live_calls_made": 0 if is_cached else 1,
+                        "budget_used": budget_tracker.live_calls_used,
+                        "budget_limit": budget_tracker.max_calls,
+                        "budget_exhausted": False,
+                    }
+                    result["pangram_meta"] = {
+                        "mode": "targeted",
+                        "status": "ok",
+                        "cached": is_cached,
+                        "cache_hits": 1 if is_cached else 0,
+                        "live_calls_made": 0 if is_cached else 1,
+                        "budget_used": budget_tracker.live_calls_used,
+                        "budget_limit": budget_tracker.max_calls,
+                        "budget_exhausted": False,
+                    }
+                except PangramBudgetExceededError:
+                    result["pangram"] = {
+                        "mode": "targeted",
+                        "model": args.pangram_model,
+                        "recommended": None,
+                        "recommended_path": recommended,
+                        "status": "budget_blocked",
+                        "cached": False,
+                        "cache_hits": 0,
+                        "live_calls_made": 0,
+                        "budget_used": budget_tracker.live_calls_used,
+                        "budget_limit": budget_tracker.max_calls,
+                        "budget_exhausted": True,
+                    }
+                    result["pangram_meta"] = {
+                        "mode": "targeted",
+                        "status": "budget_blocked",
+                        "cached": False,
+                        "cache_hits": 0,
+                        "live_calls_made": 0,
+                        "budget_used": budget_tracker.live_calls_used,
+                        "budget_limit": budget_tracker.max_calls,
+                        "budget_exhausted": True,
+                    }
+                    exit_code = 2
+
         if args.json:
             print(json.dumps(result, indent=2, ensure_ascii=False))
         else:
             print(format_compare_human(result))
-        return 0
+        return exit_code
 
     return 1
 

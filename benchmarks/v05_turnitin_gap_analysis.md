@@ -1,5 +1,7 @@
 # `gan-humanizer` v0.5.0 Empirical Gap Analysis & Cross-Validation Summary
 
+> **Erratum (v0.6.0 / R4 Baseline Integrity Notice):** The two anonymized student essays referenced below as `h1` and `h2` were subsequently confirmed to be AI-written and are **retracted as human baselines**. Both `h1` and `h2` are permanently excluded from all `v0.6.0+` calibration data, threshold tuning, and human baseline benchmarks. The historical `v0.5.0` tables below are preserved strictly for archival reproducibility.
+
 This report summarizes the empirical error analysis and strictly local cross-validation behind `gan-humanizer` **v0.5.0**. All private source texts are omitted; only aggregate statistics on an **anonymized citation-heavy analytic philosophy corpus** (two revised drafts flagged by Turnitin at **64%** and **55%** AI, one untested draft, and two **anonymized student human baseline essays**) plus reachable public cohorts from `eval_corpus.py` are reported.
 
 ---

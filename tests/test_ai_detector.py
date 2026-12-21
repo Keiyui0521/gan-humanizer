@@ -1417,3 +1417,366 @@ def test_live_desklib_and_ensemble_cross_check_and_sample_fpr_guard(tmp_path: Pa
     assert set(sanity["per_model_sample"].keys()) == set(ensemble_models.split(","))
     assert "effective_agreement" in c_data["original"]
     assert "effective_agreement" in c_data["ranking"][0]
+# ---------------------------------------------------------------------------
+# v0.6.0 unit & regression tests (zero-model)
+# ---------------------------------------------------------------------------
+
+
+def test_v06_new_stylometrics_and_zero_guards():
+    expected_keys = {
+        "func_ratio",
+        "aux_ratio",
+        "det_ratio",
+        "hedge_ratio",
+        "mean_word_len",
+        "consec_long_ratio",
+        "hyphen_per_sent",
+        "pron_opener_rate",
+        "sub_opener_rate",
+        "sent_len_cv",
+        "bin_contrast_per_sent",
+        "triad_per_sent",
+        "gerund_opener_rate",
+        "short4_ratio",
+        "nom_ratio",
+        "first_person_rate",
+        "commas_per_sent",
+        "long_sent_ratio",
+    }
+    zeros = det._zero_stylometrics()
+    assert set(zeros.keys()) == expected_keys
+    assert all(v == 0.0 for v in zeros.values())
+
+    for empty_like in (
+        "",
+        "   \n\n  ",
+        "# Section Heading\n\n---",
+        "“Quoted words, nominalization, and I, me, my, we, our, us.” (Smith, 2020, p. 12).",
+    ):
+        res = det.compute_ai_revised_metrics(empty_like)
+        assert res["ai_revised_risk"] == 0.0
+        assert res["pangram_alignment_risk"] == 0.0
+        assert res["stylometrics"] == zeros
+
+    # Known synthetic prose with quotes & citations stripped from author stylometrics:
+    # 37 author words total: 25 with len <= 4, 3 nominalizations >= 7 chars (abstraction, differences, clarity? no:
+    # clarity ends in -ity (len 7), abstraction in -tion (11), differences in -ences (11); nation is len 6 -> excluded),
+    # 5 first-person tokens (I, my, we, Our, we), 3 commas across 2 sentences, and 1 of 2 prose sentences >= 30 words.
+    sample = (
+        "I reviewed abstraction, differences in my nation, and we saw clarity. "
+        "Our team noted one clear pattern when we ran the long check, on each raw log file "
+        "from the lab test run yesterday without extra help “quoted nominalization” (Doe, 2021, p. 5)."
+    )
+    out = det.compute_ai_revised_metrics(sample)
+    st = out["stylometrics"]
+    assert st["short4_ratio"] == round(25 / 37, 4)
+    assert st["nom_ratio"] == round(3 / 37, 4)
+    assert st["first_person_rate"] == round(5 / 37, 4)
+    assert st["commas_per_sent"] == 1.5
+    assert st["long_sent_ratio"] == 0.5
+
+
+def test_v06_calibration_profiles_and_precedence(tmp_path: Path, monkeypatch, capsys):
+    t_def, p_def = det.resolve_calibration_profile("default")
+    t_pg, p_pg = det.resolve_calibration_profile("pangram")
+    assert t_def["max_ai_revised_risk"] == 62.0
+    assert t_def["sweet_spot_ppl_max"] == 28.0
+    assert p_def == det.DEFAULT_AI_REVISED_PRIORS
+
+    assert t_pg["max_ai_revised_risk"] == 44.0
+    assert t_pg["sweet_spot_ppl_max"] == 25.0
+    assert p_pg["s4_ref"] > p_def["s4_ref"]
+    assert p_pg["nom_ref"] < p_def["nom_ref"]
+    assert p_pg["fp_ref"] > p_def["fp_ref"]
+    assert p_pg["comma_ref"] > p_def["comma_ref"]
+
+    with pytest.raises(ValueError, match="Unknown calibration profile"):
+        det.resolve_calibration_profile("nonexistent")
+
+    borderline_ai = (
+        "Institutional optimization prioritizes systematic standardization, operational scalability, "
+        "and procedural accountability across complex administrative configurations without exception. "
+        "Quantitative instrumentation consolidates heterogeneous measurement protocols into uniform "
+        "governance architectures throughout contemporary organizational environments."
+    )
+    natural_human = (
+        "I noticed early on that our small team worked faster when we kept notes short. "
+        "If a rule got in the way, we changed it, tested the log again, and wrote down what broke. "
+        "My guess is that simple habits beat grand plans almost every week."
+    )
+    res_ai_def = det.compute_ai_revised_metrics(borderline_ai, priors=p_def)
+    res_ai_pg = det.compute_ai_revised_metrics(borderline_ai, priors=p_pg)
+    res_hu_pg = det.compute_ai_revised_metrics(natural_human, priors=p_pg)
+    assert res_ai_def["pangram_alignment_risk"] > res_hu_pg["pangram_alignment_risk"] + 25.0
+    assert res_ai_pg["pangram_alignment_risk"] >= res_ai_def["pangram_alignment_risk"]
+    assert res_hu_pg["ai_revised_risk"] < 25.0
+
+    # Bounded clamping for new priors & omission preserves calibration-file overrides
+    cal_file = tmp_path / "cal_v06.json"
+    cal_file.write_text(
+        json.dumps(
+            {
+                "thresholds": {"max_ai_revised_risk": 51.0},
+                "priors": {"s4_ref": 0.49, "nom_ref": 0.035, "fp_ref": 0.022, "comma_ref": 1.4},
+            }
+        ),
+        encoding="utf-8",
+    )
+    t_over, p_over = det.load_calibration_file(str(cal_file))
+    assert t_over["max_ai_revised_risk"] == 51.0
+
+    # Omitting new keys from sample_style preserves calibration-file overrides
+    kept = det.resolve_ai_revised_priors(priors=p_over, sample_style={"func_ratio": 0.41})
+    assert kept["s4_ref"] == 0.49
+    assert kept["nom_ref"] == 0.035
+    assert kept["fp_ref"] == 0.022
+    assert kept["comma_ref"] == 1.4
+
+    low_clamp = det.resolve_ai_revised_priors(
+        sample_style={"short4_ratio": 0.10, "nom_ratio": 0.001, "first_person_rate": 0.0, "commas_per_sent": 0.1}
+    )
+    assert low_clamp["s4_ref"] == 0.42
+    assert low_clamp["nom_ref"] == 0.03
+    assert low_clamp["fp_ref"] == 0.005
+    assert low_clamp["comma_ref"] == 1.0
+
+    high_clamp = det.resolve_ai_revised_priors(
+        sample_style={"short4_ratio": 0.90, "nom_ratio": 0.25, "first_person_rate": 0.20, "commas_per_sent": 5.0}
+    )
+    assert high_clamp["s4_ref"] == 0.54
+    assert high_clamp["nom_ref"] == 0.06
+    assert high_clamp["fp_ref"] == 0.03
+    assert high_clamp["comma_ref"] == 1.8
+
+    # CLI precedence: profile -> calibration-file -> bounded sample
+    doc_path = tmp_path / "doc.md"
+    doc_path.write_text(natural_human, encoding="utf-8")
+    sample_path = tmp_path / "sample.md"
+    sample_path.write_text(natural_human, encoding="utf-8")
+
+    class _StubEngine:
+        def __init__(self, *args, **kwargs):
+            self.preset = "fast"
+            self.performer_model_id = "stub-p"
+            self.observer_model_id = "stub-o"
+            self.single_model = False
+            self.load_seconds = 0.01
+
+        def calibrate_from_sample(self, s_text, base_thresholds=None, base_priors=None):
+            t = dict(det.DEFAULT_THRESHOLDS)
+            if base_thresholds:
+                t.update(base_thresholds)
+            p = det.resolve_ai_revised_priors(priors=base_priors, sample_style={"short4_ratio": 0.53})
+            return t, {
+                "word_count": 30,
+                "token_count": 35,
+                "binoculars_score": 1.05,
+                "ppl": 18.0,
+                "base_ppl": 17.5,
+                "top10_pct": 70.0,
+                "rank1000plus_pct": 1.0,
+                "sentence_nll_std": 0.5,
+                "sentence_ppl_std": 6.0,
+                "sentence_len_mean": 15.0,
+                "sentence_len_std": 4.0,
+                "ttr": 0.7,
+                "stylometrics": {"short4_ratio": 0.53},
+                "calibrated_priors": p,
+            }
+
+        def analyze_text(self, text, thresholds=None, **kwargs):
+            return {
+                "models": {"preset": "fast", "performer": "stub-p", "observer": "stub-o", "mode": "binoculars_dual"},
+                "timing_seconds": {"model_load": 0.01, "scoring": 0.01},
+                "thresholds": dict(thresholds or det.DEFAULT_THRESHOLDS),
+                "overall_verdict": "PASS",
+                "needs_rewrite": False,
+                "hot_paragraphs": [],
+                "flagged_ai_paragraphs": [],
+                "flagged_gibberish_paragraphs": [],
+                "flagged_windows": [],
+                "worst_binoculars_score": 1.05,
+                "document": {
+                    "verdict": "PASS",
+                    "reasons": [],
+                    "ai_risk_score": 10.0,
+                    "predictability_risk": 10.0,
+                    "ai_revised_risk": 8.0,
+                    "pangram_alignment_risk": 8.0,
+                    "sweet_spot_warning": False,
+                    "word_count": 30,
+                    "token_count": 35,
+                    "binoculars_score": 1.05,
+                    "fast_detect_z": -0.5,
+                    "self_curvature_z": -0.4,
+                    "ppl": 18.0,
+                    "base_ppl": 17.5,
+                    "log_ppl": 2.89,
+                    "cross_entropy": 2.86,
+                    "top10_pct": 70.0,
+                    "rank11_100_pct": 20.0,
+                    "rank101_1000_pct": 9.0,
+                    "rank1000plus_pct": 1.0,
+                    "sentence_count": 2,
+                    "sentence_nll_std": 0.5,
+                    "sentence_ppl_std": 6.0,
+                    "hot_sentences": [],
+                    "longest_top10_runs": [],
+                    "stylometrics": det._zero_stylometrics(),
+                },
+                "paragraphs": [],
+                "sliding_windows": [],
+            }
+
+    monkeypatch.setattr(det, "MLXDetectorEngine", _StubEngine)
+
+    assert det.main(["score", "--file", str(doc_path), "--calibration-profile", "pangram", "--json"]) == 0
+    out_pg = json.loads(capsys.readouterr().out)
+    assert out_pg["thresholds"]["max_ai_revised_risk"] == 44.0
+    assert out_pg["thresholds"]["sweet_spot_ppl_max"] == 25.0
+
+    assert (
+        det.main(
+            [
+                "score",
+                "--file",
+                str(doc_path),
+                "--calibration-profile",
+                "pangram",
+                "--calibration-file",
+                str(cal_file),
+                "--sample",
+                str(sample_path),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    out_prec = json.loads(capsys.readouterr().out)
+    assert out_prec["thresholds"]["max_ai_revised_risk"] == 51.0
+    assert out_prec["thresholds"]["sweet_spot_ppl_max"] == 25.0
+    assert out_prec["sample_baseline"]["calibrated_priors"]["s4_ref"] == 0.53
+    assert out_prec["sample_baseline"]["calibrated_priors"]["nom_ref"] == 0.035
+
+
+def test_v06_amber_warning_and_pangram_amber_risk_tag():
+    import re
+    import numpy as np
+
+    engine = object.__new__(det.MLXDetectorEngine)
+    engine.performer_model_id = "stub-perf"
+    engine.observer_model_id = "stub-obs"
+    engine.single_model = False
+    engine.preset = "fast"
+    engine.load_seconds = 0.0
+
+    def _tok_with_offsets(text: str):
+        ids = []
+        offsets = []
+        for idx, m in enumerate(re.finditer(r"\S+", text), start=1):
+            ids.append(idx)
+            offsets.append((m.start(), m.end()))
+        return ids, offsets
+
+    def _score_tokens(token_ids, score_from_token_idx: int = 0):
+        m = max(0, len(token_ids) - 1)
+        nll_p = np.array([2.5 if i % 2 == 0 else 3.15 for i in range(m)], dtype=np.float32)
+        xppl = np.full(m, float(np.mean(nll_p)) / 1.05 if m else 2.7, dtype=np.float32)
+        ranks = np.array([5 if i % 3 != 0 else 40 for i in range(m)], dtype=np.int32)
+        return {
+            "nll_perf": nll_p,
+            "nll_obs": np.full(m, 2.8, dtype=np.float32),
+            "xppl": xppl,
+            "var_obs": np.full(m, 1.0, dtype=np.float32),
+            "mu_perf": np.full(m, -2.8, dtype=np.float32),
+            "var_perf": np.full(m, 1.0, dtype=np.float32),
+            "ranks": ranks,
+        }
+
+    engine._tokenize_with_offsets = _tok_with_offsets
+    engine._score_tokens = _score_tokens
+
+    amber_para = (
+        "This policy has shaped how regional offices handle routine reporting during annual performance reviews. "
+        "Some managers have noted that formal procedures can slow down local teams, yet they still rely on standard "
+        "frameworks for consistency. Those arrangements balance administrative oversight with steady operations."
+    )
+    clean_para = (
+        "I noticed early on that our small team worked faster when we kept notes short. "
+        "If a rule got in the way, we changed it, tested the log again, and wrote down what broke. "
+        "My guess is that simple habits beat grand plans almost every week."
+    )
+    amber_risk = det.compute_ai_revised_metrics(amber_para)["ai_revised_risk"]
+    assert 44.0 <= amber_risk < 62.0
+
+    doc = f"{amber_para}\n\n{clean_para}"
+    rep_default = engine.analyze_text(doc, thresholds=dict(det.DEFAULT_THRESHOLDS))
+    p1_def, p2_def = rep_default["paragraphs"]
+    assert p1_def["verdict"] == "PASS"
+    assert p1_def["amber_warning"] is True
+    assert "pangram_amber_risk" in p1_def["lexical_tells"]
+
+    assert p2_def["verdict"] == "PASS"
+    assert p2_def["amber_warning"] is False
+    assert "pangram_amber_risk" not in p2_def["lexical_tells"]
+
+    assert "pangram_amber_risk" not in det.detect_lexical_tells(amber_para)
+
+    t_pg, p_pg = det.resolve_calibration_profile("pangram")
+    rep_pg = engine.analyze_text(doc, thresholds=t_pg, priors=p_pg)
+    p1_pg = rep_pg["paragraphs"][0]
+    assert p1_pg["verdict"] == "REJECT_AI"
+    assert p1_pg["amber_warning"] is False
+    assert "pangram_amber_risk" not in p1_pg["lexical_tells"]
+
+
+def test_v06_rank_key_prefers_low_pangram_amber_risk():
+    thresholds = dict(det.DEFAULT_THRESHOLDS)
+
+    cand_low_amber = {
+        "path": "low_risk.txt",
+        "overall_verdict": "PASS",
+        "cooled": True,
+        "document": {
+            "ai_risk_score": 25.0,
+            "ai_revised_risk": 22.0,
+            "pangram_alignment_risk": 18.0,
+            "ppl": 20.0,
+            "binoculars_score": 1.02,
+        },
+        "paragraphs": [{"is_prose": True, "lexical_tells": []}],
+    }
+    cand_in_amber = {
+        "path": "amber_zone.txt",
+        "overall_verdict": "PASS",
+        "cooled": True,
+        "document": {
+            "ai_risk_score": 25.0,
+            "ai_revised_risk": 52.0,
+            "pangram_alignment_risk": 56.0,
+            "ppl": 20.0,
+            "binoculars_score": 1.04,
+        },
+        "paragraphs": [{"is_prose": True, "lexical_tells": []}],
+    }
+    ranked_std = sorted([cand_in_amber, cand_low_amber], key=lambda e: det._rank_key(e, thresholds=thresholds))
+    assert [c["path"] for c in ranked_std] == ["low_risk.txt", "amber_zone.txt"]
+
+    cc_low = {
+        **cand_low_amber,
+        "classifier_ai_prob": 0.15,
+        "classifier_verdict": "PASS",
+        "agreement": "both_pass",
+    }
+    cc_amber = {
+        **cand_in_amber,
+        "classifier_ai_prob": 0.15,
+        "classifier_verdict": "PASS",
+        "agreement": "both_pass",
+    }
+    ranked_cc = sorted([cc_amber, cc_low], key=lambda e: det._rank_key(e, thresholds=thresholds))
+    assert [c["path"] for c in ranked_cc] == ["low_risk.txt", "amber_zone.txt"]
+
+    min_a = {"path": "a.txt", "overall_verdict": "PASS", "cooled": True, "document": {"ai_risk_score": 10.0, "ppl": 19.0}}
+    min_b = {"path": "b.txt", "overall_verdict": "PASS", "cooled": True, "document": {"ai_risk_score": 20.0, "ppl": 19.0}}
+    assert [c["path"] for c in sorted([min_b, min_a], key=det._rank_key)] == ["a.txt", "b.txt"]

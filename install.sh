@@ -25,7 +25,8 @@ fi
 mkdir -p "$SKILL_DST/scripts"
 cp "$SKILL_SRC/SKILL.md" "$SKILL_DST/SKILL.md"
 cp "$SKILL_SRC/scripts/ai_detector.py" "$SKILL_DST/scripts/ai_detector.py"
-chmod +x "$SKILL_DST/scripts/ai_detector.py"
+chmod 644 "$SKILL_DST/SKILL.md"
+chmod 755 "$SKILL_DST/scripts/ai_detector.py"
 
 if [[ "$REINSTALL_VENV" -eq 1 && -d "$VENV_DIR" ]]; then
   rm -rf "$VENV_DIR"
@@ -64,6 +65,6 @@ echo "Verifying ai_detector.py..."
 
 echo ""
 echo "Installed gan-humanizer to: $SKILL_DST"
-echo "Detector CLI: \"$VENV_DIR/bin/python\" \"$SKILL_DST/scripts/ai_detector.py\" score --file <path> --json"
-echo "Cross-check:  \"$VENV_DIR/bin/python\" \"$SKILL_DST/scripts/ai_detector.py\" score --file <path> --cross-check --json"
+echo "Detector CLI:    \"$VENV_DIR/bin/python\" \"$SKILL_DST/scripts/ai_detector.py\" score --file <path> --json"
+echo "Pangram profile: \"$VENV_DIR/bin/python\" \"$SKILL_DST/scripts/ai_detector.py\" score --file <path> --calibration-profile pangram --cross-check --json"
 echo "Note: First run downloads the MLX Qwen2.5-1.5B 4-bit pair (~1.76 GB) and RoBERTa classifier (~499 MB on --cross-check)."
