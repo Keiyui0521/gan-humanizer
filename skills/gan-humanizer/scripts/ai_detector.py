@@ -86,6 +86,10 @@ _ABBREV_RE = re.compile(
 )
 
 _HEADING_RE = re.compile(r"^\s{0,3}(?:#{1,6}\s+|[-*_]{3,}\s*$|```)")
+_REFERENCES_HEADING_RE = re.compile(
+    r"^\s{0,3}#{1,6}\s+(?:references|reference|bibliography|works\s+cited)\s*$",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -98,10 +102,15 @@ class SpanRecord:
 
 
 def split_paragraphs(text: str) -> List[SpanRecord]:
-    """Split text into paragraphs on blank lines, preserving exact char offsets."""
+    """Split text into paragraphs on blank lines, preserving exact char offsets.
+
+    Entries following a top-level References / Bibliography / Works Cited heading
+    are marked `is_prose=False` so bibliographic citations are never scored as prose.
+    """
     paragraphs: List[SpanRecord] = []
     # Match maximal blocks separated by blank lines
     idx = 0
+    in_references = False
     for match in re.finditer(r"(?:^|\n\s*\n)([^\n].*?)(?=\n\s*\n|\Z)", text, flags=re.DOTALL):
         raw = match.group(1)
         start = match.start(1)
@@ -116,6 +125,11 @@ def split_paragraphs(text: str) -> List[SpanRecord]:
         # Check if pure markdown heading / divider / fence
         lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
         is_heading_only = len(lines) == 1 and bool(_HEADING_RE.match(lines[0]))
+        if is_heading_only and _REFERENCES_HEADING_RE.match(lines[0]):
+            in_references = True
+        elif is_heading_only and in_references:
+            # A subsequent markdown heading (e.g., Appendix) exits the references block
+            in_references = False
         idx += 1
         paragraphs.append(
             SpanRecord(
@@ -123,7 +137,7 @@ def split_paragraphs(text: str) -> List[SpanRecord]:
                 start_char=s_pos,
                 end_char=e_pos,
                 text=stripped,
-                is_prose=not is_heading_only,
+                is_prose=(not is_heading_only) and (not in_references),
             )
         )
     if not paragraphs and text.strip():
@@ -339,6 +353,45 @@ _SYNTAX_WITH_ING_EXCLUDED = frozenset(
         "remaining", "following", "preceding", "corresponding", "resulting",
         "emerging", "growing", "mounting", "increasing", "decreasing", "varying",
         "differing", "opposing",
+    }
+)
+
+# Turnitin-calibrated frontier-LLM / AI-revised discourse tells (v0.4)
+# Empirically calibrated against Turnitin AI-revised highlights vs. passed student prose.
+_TURNITIN_RHETORICAL_OPENER_RE = re.compile(r"^[^.!?]{15,260}\?(?:\s|$)")
+_TURNITIN_EPIGRAM_ANTITHESIS_RE = re.compile(
+    r",\s+not\s+(?:just\s+|merely\s+|only\s+)?[A-Za-z][A-Za-z0-9'’ -]{2,45}(?:\s+alone)?\s*(?:\([^)]+\))?\s*[.!?]\s*$",
+    re.IGNORECASE,
+)
+_TURNITIN_TAKE_COLON_RE = re.compile(
+    r"(?:^|[.!?]\s+)(?:Take|Consider)\s+[A-Za-z][A-Za-z0-9'’ -]{2,35}:\s+",
+)
+_TURNITIN_EXPLANATORY_COLON_RE = re.compile(
+    r"(?<!\bhttp)(?<!\bhttps)(?<!\be\.g)(?<!\bi\.e):\s+[a-z]",
+)
+_TURNITIN_METAPHOR_IDIOM_RE = re.compile(
+    r"\b(?:shuts?\s+that\s+door|closes?\s+off|carv(?:e|es|ed|ing)\s+up|dislodg(?:e|es|ed|ing)|"
+    r"get(?:s|ting)?\s+past|bit(?:e|es|ing)\s+the\s+bullet|carrying\s+[^.!?]{1,40}\balone\b|"
+    r"opens?\s+the\s+door\s+to|lays?\s+bare|cuts?\s+through|paves?\s+the\s+way)\b",
+    re.IGNORECASE,
+)
+_TURNITIN_COINED_HYPHEN_RE = re.compile(
+    r"\b([a-z]{3,}-(?:blind|proof|free|driven|based|oriented|centric|heavy|rich|ready|resistant|averse|citing|sufficiency|hocness))\b",
+    re.IGNORECASE,
+)
+_TURNITIN_HYPHEN_WHITELIST = frozenset(
+    {
+        "pain-free",
+        "evidence-based",
+        "rule-based",
+        "self-driven",
+        "data-driven",
+        "case-based",
+        "time-based",
+        "risk-free",
+        "error-free",
+        "cost-free",
+        "user-centric",
     }
 )
 
@@ -669,6 +722,25 @@ def detect_lexical_tells(text: str, prev_text: Optional[str] = None) -> List[str
         shared_verbs = sorted(_extract_uncommon_verbs(text) & _extract_uncommon_verbs(prev_text))
         for lemma in shared_verbs:
             add(f"duplicate_adjacent_verb:{lemma}")
+
+    # 5. Turnitin-calibrated frontier-LLM / AI-revised discourse tells
+    # Strip quoted strings so author quotations are never penalized.
+    no_quotes = re.sub(r"[“\"][^”\"]+[”\"]", " QUOTE ", text)
+    if _TURNITIN_RHETORICAL_OPENER_RE.match(text.strip()):
+        add("turnitin_rhetorical_opener")
+    for m_hy in _TURNITIN_COINED_HYPHEN_RE.finditer(no_quotes):
+        w = m_hy.group(1).lower()
+        if w not in _TURNITIN_HYPHEN_WHITELIST:
+            add(f"turnitin_coined_hyphen:{w}")
+    for m_met in _TURNITIN_METAPHOR_IDIOM_RE.finditer(no_quotes):
+        phrase = re.sub(r"\s+", " ", m_met.group(0).strip().lower())
+        add(f"turnitin_metaphor:{phrase}")
+    if _TURNITIN_TAKE_COLON_RE.search(no_quotes) or len(_TURNITIN_EXPLANATORY_COLON_RE.findall(no_quotes)) >= 2:
+        add("turnitin_appositive_colon")
+    for s in split_sentences(no_quotes):
+        if _TURNITIN_EPIGRAM_ANTITHESIS_RE.search(s.text.strip()):
+            add("turnitin_epigram_antithesis")
+            break
 
     return tells
 
@@ -1382,6 +1454,8 @@ class MLXDetectorEngine:
                 verdict == "PASS" and metrics["ppl"] is not None and metrics["ppl"] > sweet_spot_max
             )
             lexical_tells = detect_lexical_tells(p.text, prev_prose_text)
+            if sweet_spot_warning and "turnitin_overcooked_compression" not in lexical_tells:
+                lexical_tells.append("turnitin_overcooked_compression")
             echo_overlap = compute_echo_overlap(p.text, prev_prose_text)
             prev_prose_text = p.text
             para_results.append(
@@ -1775,6 +1849,15 @@ def _rank_key(
     bino = entry["document"]["binoculars_score"]
     neg_bino = -float(bino) if bino is not None else -float(ppl or 0.0)
 
+    # Anti-Goodharting tell penalty: among passing candidates, prefer clean plain prose
+    # with zero Turnitin/syntax/lexical tells over over-compressed aphoristic prose.
+    all_tells: List[str] = []
+    for p_item in entry.get("paragraphs") or []:
+        if p_item.get("is_prose", True):
+            all_tells.extend(p_item.get("lexical_tells") or [])
+    turnitin_tell_count = sum(1 for t in all_tells if t.startswith("turnitin_"))
+    tell_penalty = round(0.5 * len(all_tells) + 1.5 * turnitin_tell_count, 3)
+
     cls_prob = entry.get("classifier_ai_prob")
     if cls_prob is not None:
         agreement = entry.get("agreement")
@@ -1794,15 +1877,20 @@ def _rank_key(
             overcook_penalty = round((float(ppl) - sweet_max) / 10.0, 3)
         else:
             overcook_penalty = 0.0
-        combined_score = round(risk + 50.0 * float(cls_prob) + 15.0 * overcook_penalty, 3)
-        return (is_gib, pass_tier, not_cooled, combined_score, overcook_penalty, risk, neg_bino)
+        effective_tell_penalty = tell_penalty if pass_tier == 0 else 0.0
+        combined_score = round(
+            risk + 50.0 * float(cls_prob) + 15.0 * overcook_penalty + 2.0 * effective_tell_penalty,
+            3,
+        )
+        return (is_gib, pass_tier, not_cooled, combined_score, overcook_penalty, effective_tell_penalty, risk, neg_bino)
 
     not_pass = 0 if v == "PASS" else 1
     if not_pass == 0 and ppl is not None and ppl > sweet_max:
         overcook_penalty = round((float(ppl) - sweet_max) / 10.0, 3)
     else:
         overcook_penalty = 0.0
-    return (is_gib, not_pass, not_cooled, overcook_penalty, risk, neg_bino)
+    effective_tell_penalty = tell_penalty if not_pass == 0 else 0.0
+    return (is_gib, not_pass, not_cooled, overcook_penalty, effective_tell_penalty, risk, neg_bino)
 
 
 def format_score_human(report: Dict[str, Any], label: str) -> str:

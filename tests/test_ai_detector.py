@@ -653,3 +653,79 @@ def test_live_compare_with_roberta_cross_check(tmp_path: Path):
     assert plain_data["cross_check_meta"] is None
     assert "classifier_ai_prob" not in plain_data["original"]
     assert "classifier_ai_prob" not in plain_data["ranking"][0]
+
+
+def test_split_paragraphs_skips_references_section():
+    """Verify APA/MLA entries under `## References` are excluded from prose scoring."""
+    doc = (
+        "# Sample Title\n\n"
+        "This opening paragraph makes a straightforward empirical claim about memory retrieval.\n\n"
+        "## References\n\n"
+        "Smith, J. (2019). Memory retrieval in adults. *Journal of Psychology, 12*(3), 10-25.\n\n"
+        "Lee, K. (2021). Source attribution errors. *Cognitive Science, 45*(1), 100-120.\n\n"
+        "## Appendix\n\n"
+        "This appendix paragraph should resume being treated as prose."
+    )
+    paras = det.split_paragraphs(doc)
+    by_preview = {p.text[:18]: p.is_prose for p in paras}
+    assert by_preview["# Sample Title"] is False
+    assert by_preview["This opening parag"] is True
+    assert by_preview["## References"] is False
+    assert by_preview["Smith, J. (2019). "] is False
+    assert by_preview["Lee, K. (2021). So"] is False
+    assert by_preview["## Appendix"] is False
+    assert by_preview["This appendix para"] is True
+
+
+def test_turnitin_calibrated_tells_and_human_zero_fp():
+    """Verify v0.4 Turnitin-calibrated tells catch AI-revised tropes without false positives on plain prose."""
+    ai_revised_para = (
+        "Can formal benchmarks separate genuine reasoning from surface recall without human judgment? "
+        "This debunking-proof, conflict-free framing shuts that door and closes off ordinary objections. "
+        "Take standard evaluation: benchmarks carve up easy tasks while missing real failure modes. "
+        "Reliable generalization requires grounded causal models, not surface pattern matching alone."
+    )
+    tells = det.detect_lexical_tells(ai_revised_para)
+    assert "turnitin_rhetorical_opener" in tells
+    assert "turnitin_coined_hyphen:debunking-proof" in tells
+    assert "turnitin_coined_hyphen:conflict-free" in tells
+    assert any(t.startswith("turnitin_metaphor:shuts that door") for t in tells)
+    assert "turnitin_appositive_colon" in tells
+    assert "turnitin_epigram_antithesis" in tells
+
+    plain_human_para = (
+        "Standard benchmarks often fail to separate genuine reasoning from memorized patterns. "
+        "If a model answers correctly only because similar examples appeared during training, "
+        "the test score overstates what it can actually do. An evidence-based audit therefore "
+        "needs new test items that vary the underlying structure of the problem. "
+        "Even then, strong results on one task do not settle whether the system generalizes broadly."
+    )
+    human_tells = [t for t in det.detect_lexical_tells(plain_human_para) if t.startswith("turnitin_")]
+    assert human_tells == []
+
+
+def test_rank_key_blocks_mlx_goodharting_with_turnitin_tells():
+    """Verify `_rank_key` prefers clean in-sweet-spot human prose over over-cooked tell-heavy prose."""
+    clean_cand = {
+        "overall_verdict": "PASS",
+        "cooled": True,
+        "document": {"ai_risk_score": 4.0, "ppl": 21.0, "binoculars_score": 0.96},
+        "paragraphs": [{"is_prose": True, "lexical_tells": []}],
+    }
+    overcooked_tell_cand = {
+        "overall_verdict": "PASS",
+        "cooled": True,
+        "document": {"ai_risk_score": 0.0, "ppl": 38.0, "binoculars_score": 1.05},
+        "paragraphs": [
+            {
+                "is_prose": True,
+                "lexical_tells": [
+                    "turnitin_rhetorical_opener",
+                    "turnitin_coined_hyphen:debunking-proof",
+                    "turnitin_overcooked_compression",
+                ],
+            }
+        ],
+    }
+    assert det._rank_key(clean_cand) < det._rank_key(overcooked_tell_cand)
+

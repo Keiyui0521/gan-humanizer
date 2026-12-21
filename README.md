@@ -128,6 +128,17 @@ DETECTOR_SCRIPT="$HOME/.agents/skills/gan-humanizer/scripts/ai_detector.py"
 
 ---
 
+## What's New in v0.4 (Turnitin-Calibrated AI-Revised Defense & Anti-Goodharting)
+
+Real-world Turnitin evaluation on citation-heavy analytic philosophy revealed a subtle failure mode in open-source detectors (including Qwen2.5 MLX Binoculars, `fakespot-ai/roberta-base-ai-text-detection-v1`, and even 1.7 GB DeBERTa-v3-large): aggressively compressing prose into high-PPL (`30–47`), aphoristic punchlines **Goodharts** local token-predictability scores down to `0.0%` while actively triggering Turnitin's proprietary *AI-generated and AI-revised* classifier. v0.4 closes this gap:
+
+1. **6 Turnitin-Calibrated `turnitin_*` Discourse Tells**: `detect_lexical_tells()` and `analyze_text()` now flag `turnitin_rhetorical_opener`, `turnitin_coined_hyphen`, `turnitin_metaphor`, `turnitin_appositive_colon`, `turnitin_epigram_antithesis`, and `turnitin_overcooked_compression` (`ppl > sweet_spot_ppl_max`), with zero false positives on natural human baseline prose.
+2. **Anti-Goodharting Ranking Penalty in `compare`**: `_rank_key()` now penalizes `turnitin_*` / `lexical_tells` alongside `sweet_spot_ppl_max` over-cooking among `PASS` candidates, guiding Best-of-3 selection toward plain, natural human prose (`PPL 12–28`) rather than over-compressed aphorisms.
+3. **Automatic Reference / Bibliography Exclusion**: `split_paragraphs()` now marks entries under trailing `## References` / `## Bibliography` / `## Works Cited` headings as `is_prose=False`, eliminating false `REJECT_AI` flags on APA/MLA citation lists.
+4. **Updated Rewriting Policy (`SKILL.md`)**: Step 2 and Step 4.5 explicitly ban all 6 `turnitin_*` AI-revised patterns and enforce the anti-Goodharting human sweet-spot rule.
+
+---
+
 ## What's New in v0.3 (Cross-Detector Joint Voting & Structural Defense)
 
 v0.2 exposed a real-world single-detector blind spot: a paragraph-by-paragraph rewrite can pass local Qwen2.5 MLX predictability while still being caught by an independent RoBERTa classifier (`mlx_only_pass`) due to surviving essay skeletons and "advanced LLM syntax" templates. v0.3 closes that gap with four coordinated upgrades:

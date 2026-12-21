@@ -136,12 +136,18 @@ For **each flagged `REJECT_AI` / `REJECT_GIBBERISH` paragraph** (`paragraph_id =
 - **Variant B — High Density + Clustered Burstiness**: Group 2–3 dense analytical sentences together where the argument is hardest, followed by a crisp, short release sentence. Cluster complexity naturally; never alternate mechanically short-long-short-long.
 - **Variant C — Non-Default Accurate Phrasing + Stripped Connectives**: Replace high-probability default verbs and phrasing with accurate, slightly less predictable scholarly verbs; cut mechanical paragraph-opening connectives (`However`, `Moreover`, `Furthermore`, `Nevertheless`, `Consequently`); replace over-explicit repeated noun phrases with natural pronouns or short demonstratives (`this view`, `the account`, `it`) once context is clear.
 
-**Plain SVO Academic Prose + Anti-Advanced-LLM-Syntax Ban (RoBERTa Defense):**
-After cutting obvious cliché words, LLMs routinely fall back to four high-signal syntactic templates that RoBERTa classifiers catch immediately (flagged in `lexical_tells` as `syntax_*`). **Ban all four across every variant:**
+**Plain SVO Academic Prose + Anti-Advanced-LLM-Syntax & Turnitin AI-Revised Defense:**
+After cutting obvious cliché words, LLMs routinely fall back to syntactic and discourse templates that RoBERTa and Turnitin's *AI-generated and AI-revised* classifiers catch immediately (flagged in `lexical_tells` as `syntax_*` and `turnitin_*`). **Ban all of the following across every variant:**
 1. **Sentence-opening participial clauses** (`syntax_opener_participle:<word>`): no `Spanning 700 verses, ...`, `Overwhelmed at the prospect, ...`, `Faced with ...`, `Grounded in ...`.
 2. **Mid-sentence `, with [person/concept] [V-ing]`** (`syntax_with_participle:<phrase>`): no `..., with Krishna explaining...`, `..., with Arjuna embodying...`.
 3. **Trailing `, [V-ing]` wrap-up clauses** (`syntax_trailing_participle:<verb>`): no `..., insisting that...`, `..., placing ... at the center...`, `..., revealing...`.
 4. **Balanced semicolon antithesis** (`syntax_balanced_semicolon`): no symmetric two-clause pairs like `X pulls one way; Y pulls the other.` (ordinary citation semicolons like `(Lewis 1981; Ahmed 2014)` remain fine).
+5. **Turnitin AI-Revised Discourse Tells (`turnitin_*`)** — empirically calibrated against real Turnitin reports where high-PPL compressed rewrites still got flagged as AI-revised:
+   - No **rhetorical-question paragraph openers** (`turnitin_rhetorical_opener`: e.g., `Can X separate Y without Z?`). Start with a plain declarative claim.
+   - No **coined hyphenated modifiers** (`turnitin_coined_hyphen:<word>`: e.g., `veridicality-blind`, `debunking-proof`, `conflict-free`, `cue-driven`, `non-citing`, `content-sufficiency`). Unpack them into ordinary English clauses.
+   - No **punchy metaphorical idioms with abstract subjects** (`turnitin_metaphor:<phrase>`: e.g., `shuts that door`, `closes off`, `carve up`, `dislodge`, `get past`, `bite the bullet`, `lays bare`). Use plain scholarly verbs (`show`, `argue`, `exclude`, `fail`, `depend`).
+   - No **epigrammatic `X, not Y` / `not X alone` closing punchlines** (`turnitin_epigram_antithesis`) or **punchy `Take X:` / stacked appositive colons** (`turnitin_appositive_colon`).
+   - **Anti-Goodharting Rule (`turnitin_overcooked_compression`)**: NEVER chase high local Qwen PPL (`> 28`) by compressing prose into dense, aphoristic punchlines. Over-cooked compression fools small local LMs (`risk = 0.0`) while triggering Turnitin's *AI-revised* detector. Aim for natural, slightly looser student/scholarly prose inside the human sweet spot (`PPL 12–28`).
 
 Default to **clear, direct Subject-Verb-Object (SVO) sentences** with uneven, natural academic cadence. Cut or compress any AI Structural Filler listed in `warrants.md` (intro roadmaps, significance puffery, preachy wrap-ups) instead of paraphrasing it.
 
@@ -252,7 +258,7 @@ If neither path passes both the detector improvement check and `D_fidelity`, lea
 
 Statistical `PASS` is necessary, not always sufficient for clean scholarly prose. Once all paragraphs reach MLX `PASS`:
 
-1. **Inspect Residual Tells**: Check every paragraph's `lexical_tells` array from `ai_detector.py score --json` (`cliche:*`, `summary_opener:*`, `transition_opener:*`, `transition_overuse:*`, `participle_padding:*`, `duplicate_adjacent_verb:<lemma>`, plus all four RoBERTa-sensitive `syntax_*` tags: `syntax_opener_participle:*`, `syntax_with_participle:*`, `syntax_trailing_participle:*`, `syntax_balanced_semicolon`) **plus** a quick manual scan against `academic-humanizer` / `humanizer` residual clichés.
+1. **Inspect Residual Tells**: Check every paragraph's `lexical_tells` array from `ai_detector.py score --json` (`cliche:*`, `summary_opener:*`, `transition_opener:*`, `transition_overuse:*`, `participle_padding:*`, `duplicate_adjacent_verb:<lemma>`, all four RoBERTa-sensitive `syntax_*` tags, **and all six Turnitin-calibrated `turnitin_*` tags**: `turnitin_rhetorical_opener`, `turnitin_coined_hyphen:*`, `turnitin_metaphor:*`, `turnitin_appositive_colon`, `turnitin_epigram_antithesis`, `turnitin_overcooked_compression`) **plus** a quick manual scan against `academic-humanizer` / `humanizer` residual clichés.
 2. **Skip Polish if Clean**: If no residual tells or clichés remain, skip directly to running `score --file <current_version> --cross-check --json` (Step 4.6 check) and then the Final Report.
 3. **1 Targeted Lexical/Syntax Polish Pass (Gemini 4 Only)**: If residual tells exist, edit **ONLY** the affected paragraph(s) (leave all clean paragraphs byte-identical) using plain direct SVO prose and save 1–3 surgical polish candidate(s) to `candidates/polish_p{k}_A.txt` (and `B`/`C` if testing alternatives).
 4. **Strict In-Context Non-Regression Gate (`compare --cross-check`)**: For each polished paragraph `k`, run:
