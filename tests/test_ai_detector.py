@@ -1029,6 +1029,16 @@ def test_detect_lexical_tells_v05_new_tags_and_negative():
     assert human_tells == []
 
 
+def test_split_sentences_note_abbreviation_does_not_split():
+    text = "Earlier accounts record this boundary (Smith, 2011, n. 9). Next sentence follows cleanly."
+    sents = det.split_sentences(text)
+    assert len(sents) == 2
+    assert sents[0].text == "Earlier accounts record this boundary (Smith, 2011, n. 9)."
+    assert sents[1].text == "Next sentence follows cleanly."
+    for s in sents:
+        assert text[s.start_char : s.end_char] == s.text
+
+
 def test_classify_metrics_two_axis_and_backward_compat():
     engine = object.__new__(det.MLXDetectorEngine)
     thresholds = dict(det.DEFAULT_THRESHOLDS)
@@ -1051,6 +1061,36 @@ def test_classify_metrics_two_axis_and_backward_compat():
     assert v == "REJECT_AI"
     assert risk == 68.5
     assert any("ai_revised_risk=" in r for r in reasons)
+
+    # Synthetic dict with ppl=None and omitted binoculars_score must not raise TypeError/KeyError
+    v_none, reasons_none, risk_none = engine.classify_metrics(
+        {
+            "token_count": 40,
+            "word_count": 30,
+            "ppl": None,
+            "top10_pct": 60.0,
+            "rank1000plus_pct": 1.0,
+            "sentence_count": 2,
+            "sentence_ppl_std": None,
+        },
+        thresholds,
+    )
+    assert v_none == "PASS" and reasons_none == [] and risk_none == 0.0
+
+    v_none_ai, reasons_none_ai, risk_none_ai = engine.classify_metrics(
+        {
+            "token_count": 40,
+            "word_count": 30,
+            "ppl": None,
+            "top10_pct": 60.0,
+            "rank1000plus_pct": 1.0,
+            "sentence_count": 2,
+            "sentence_ppl_std": None,
+            "ai_revised_risk": 70.0,
+        },
+        thresholds,
+    )
+    assert v_none_ai == "REJECT_AI" and risk_none_ai == 70.0 and any("ai_revised_risk=" in r for r in reasons_none_ai)
 
 
 def test_span_metrics_curvature_guards():

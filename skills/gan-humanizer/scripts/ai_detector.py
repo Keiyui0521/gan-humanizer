@@ -98,7 +98,7 @@ DEFAULT_AI_REVISED_PRIORS: Dict[str, float] = {
 _ABBREV_RE = re.compile(
     r"(?:"
     r"\b(?:e\.g|i\.e|cf|vs|etc|al|Fig|Figs|No|Nos|Dr|Prof|Mr|Mrs|Ms|St|Jr|Sr|"
-    r"Ch|Sec|Vol|pp|p|ed|eds|trans|rev|repr|approx|ca|viz|ibid|op|cit)"
+    r"Ch|Sec|Vol|pp|p|n|ed|eds|trans|rev|repr|approx|ca|viz|ibid|op|cit)"
     r"|\b[A-Z]"
     r")\.$"
 )
@@ -1777,17 +1777,20 @@ class MLXDetectorEngine:
         }
 
     def _compute_predictability_risk(self, metrics: Dict[str, Any]) -> float:
-        bino = metrics["binoculars_score"]
-        ppl = metrics["ppl"]
-        top10 = metrics["top10_pct"]
-        ppl_std = metrics["sentence_ppl_std"] if metrics["sentence_ppl_std"] is not None else 8.0
+        bino = metrics.get("binoculars_score")
+        ppl = metrics.get("ppl")
+        if ppl is None:
+            return 0.0
+        top10 = float(metrics.get("top10_pct") or 0.0)
+        ppl_std = metrics.get("sentence_ppl_std")
+        ppl_std_val = float(ppl_std) if ppl_std is not None else 8.0
 
         top10_risk = float(np.clip((top10 - 68.0) / (94.0 - 68.0), 0.0, 1.0))
-        ppl_risk = float(np.clip((22.0 - ppl) / (22.0 - 4.0), 0.0, 1.0))
-        burst_risk = float(np.clip((10.0 - ppl_std) / (10.0 - 1.5), 0.0, 1.0))
+        ppl_risk = float(np.clip((22.0 - float(ppl)) / (22.0 - 4.0), 0.0, 1.0))
+        burst_risk = float(np.clip((10.0 - ppl_std_val) / (10.0 - 1.5), 0.0, 1.0))
 
         if bino is not None:
-            bino_risk = float(np.clip((1.02 - bino) / (1.02 - 0.65), 0.0, 1.0))
+            bino_risk = float(np.clip((1.02 - float(bino)) / (1.02 - 0.65), 0.0, 1.0))
             pred_risk = (0.42 * ppl_risk + 0.34 * top10_risk + 0.16 * bino_risk + 0.08 * burst_risk) * 100.0
         else:
             pred_risk = (0.48 * ppl_risk + 0.40 * top10_risk + 0.12 * burst_risk) * 100.0
@@ -1809,22 +1812,23 @@ class MLXDetectorEngine:
         reasons: List[str] = []
 
         # 1. Anti-gibberish gate first (prevents thesaurus salad / broken English gaming)
-        if metrics["rank1000plus_pct"] > thresholds["max_rank1000plus_pct"]:
+        rank1k = float(metrics.get("rank1000plus_pct") or 0.0)
+        ppl = metrics.get("ppl")
+        if rank1k > thresholds["max_rank1000plus_pct"]:
             reasons.append(
-                f"rank1000plus_pct={metrics['rank1000plus_pct']:.1f}% > {thresholds['max_rank1000plus_pct']:.1f}% ceiling"
+                f"rank1000plus_pct={rank1k:.1f}% > {thresholds['max_rank1000plus_pct']:.1f}% ceiling"
             )
-        if metrics["ppl"] is not None and metrics["ppl"] > thresholds["max_ppl_gibberish"]:
+        if ppl is not None and ppl > thresholds["max_ppl_gibberish"]:
             reasons.append(
-                f"ppl={metrics['ppl']:.1f} > {thresholds['max_ppl_gibberish']:.1f} gibberish ceiling"
+                f"ppl={ppl:.1f} > {thresholds['max_ppl_gibberish']:.1f} gibberish ceiling"
             )
         if reasons:
             return "REJECT_GIBBERISH", reasons, 100.0
 
         # 2. Compute Axis 1 (predictability_risk) and Axis 2 (ai_revised_risk)
-        bino = metrics["binoculars_score"]
-        ppl = metrics["ppl"]
-        top10 = metrics["top10_pct"]
-        ppl_std = metrics["sentence_ppl_std"] if metrics["sentence_ppl_std"] is not None else 8.0
+        bino = metrics.get("binoculars_score")
+        top10 = float(metrics.get("top10_pct") or 0.0)
+        ppl_std = metrics.get("sentence_ppl_std") if metrics.get("sentence_ppl_std") is not None else 8.0
 
         pred_risk = self._compute_predictability_risk(metrics)
         ai_rev_risk = round(float(metrics.get("ai_revised_risk") or 0.0), 2)
@@ -1835,7 +1839,7 @@ class MLXDetectorEngine:
             reasons.append(
                 f"binoculars_score={bino:.4f} < {thresholds['min_binoculars']:.4f}"
             )
-        if ppl < thresholds["min_ppl_hard"]:
+        if ppl is not None and ppl < thresholds["min_ppl_hard"]:
             reasons.append(
                 f"ppl={ppl:.2f} < {thresholds['min_ppl_hard']:.1f} floor"
             )
@@ -1843,12 +1847,12 @@ class MLXDetectorEngine:
             reasons.append(
                 f"top10_pct={top10:.1f}% > {thresholds['hard_max_top10_pct']:.1f}% ceiling"
             )
-        if not reasons and ppl < thresholds["min_ppl_compound"]:
+        if not reasons and ppl is not None and ppl < thresholds["min_ppl_compound"]:
             if top10 > thresholds["max_top10_compound"]:
                 reasons.append(
                     f"low ppl={ppl:.2f} (< {thresholds['min_ppl_compound']:.1f}) with high top10_pct={top10:.1f}% (> {thresholds['max_top10_compound']:.1f}%)"
                 )
-            elif metrics["sentence_count"] >= 2 and ppl_std < thresholds["min_sentence_ppl_std"]:
+            elif metrics.get("sentence_count", 0) >= 2 and ppl_std < thresholds["min_sentence_ppl_std"]:
                 reasons.append(
                     f"low ppl={ppl:.2f} (< {thresholds['min_ppl_compound']:.1f}) with flat burstiness (sentence_ppl_std={ppl_std:.2f} < {thresholds['min_sentence_ppl_std']:.1f})"
                 )

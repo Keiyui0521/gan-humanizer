@@ -31,7 +31,7 @@ This report summarizes the empirical error analysis and strictly local cross-val
 | :--- | :---: | :--- | :--- | :--- |
 | Flagged Draft A | 64% AI | `PASS` (`10.76`, `0` hot) | **`REJECT_AI`** (`80.16` [`10.76` / `80.16`], 6 hot) | **`REJECT_AI`** (`97.45`, 9 hot) |
 | Flagged Draft B | 55% AI | `PASS` (`19.44`, `0` hot) | **`REJECT_AI`** (`62.20` [`19.44` / `62.20`], 3 hot) | **`REJECT_AI`** (`83.52`, 7 hot) |
-| Untested Draft C | untested | `PASS` (`17.52`, `0` hot) | `PASS` (`53.57` [`17.52` / `53.57`], 3 hot paras) | **`REJECT_AI`** (`76.00`, 5 hot) |
+| Untested Draft C | untested | `PASS` (`17.52`, `0` hot) | **`REJECT_AI`** (`53.57` [`17.52` / `53.57`], `3` hot paras) | **`REJECT_AI`** (`76.00`, 5 hot) |
 | Human Baseline `h1` | Human | `PASS` (`20.70`, `0` hot) | **`PASS`** (`20.70` [`20.70` / `2.19`], `0` hot) | **`PASS`** (`20.70`, `0` hot) |
 | Human Baseline `h2` | Human | `PASS` (`1.12`, `0` hot) | **`PASS`** (`6.33` [`1.12` / `6.33`], `0` hot) | **`PASS`** (`12.07`, `0` hot) |
 | Combined `h1 + h2` | Human | `PASS` (`4.55`, `0` hot) | **`PASS`** (`4.55` [`4.55` / `2.19`], `0` hot) | **`PASS`** (`4.55`, `0` hot) |
