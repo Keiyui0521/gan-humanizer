@@ -12,15 +12,18 @@ MLX 4-bit model pair (default: Qwen2.5-1.5B-4bit + Qwen2.5-1.5B-Instruct-4bit):
     rank1000plus_pct (purple, used as anti-gibberish ceiling)
   - Sentence-level burstiness: std-dev of per-sentence NLL and per-sentence PPL
   - Hot spans: most predictable sentences + longest consecutive Top-10 token runs
+  - Analytical Fast-DetectGPT conditional curvature (fast_detect_z & self_curvature_z)
+  - Domain-general AI-revised stylometric risk (Axis 2) + lexical/discourse tells
   - Turnitin-style sliding windows (default 5 sentences, stride 2)
   - Explicit verdicts: PASS, REJECT_AI, REJECT_GIBBERISH
 
 Subcommands:
-  score   --file <path_or_dash> [--sample <path>] [--preset fast|strong] [--model <id>]
-          [--observer-model <id>] [--single-model] [--window-sentences 5] [--window-stride 2]
-          [--cross-check] [--classifier-model <id>] [--classifier-threshold <float>] [--json]
-  compare --orig <path> --candidates <p1> <p2> ... [--sample <path>] [--preset fast|strong]
-          [--model <id>] [--observer-model <id>] [--single-model]
+  score   --file <path_or_dash> [--sample <path>] [--calibration-file <path.json>]
+          [--preset fast|strong] [--model <id>] [--observer-model <id>] [--single-model]
+          [--window-sentences 5] [--window-stride 2] [--cross-check]
+          [--classifier-model <id>] [--classifier-threshold <float>] [--json]
+  compare --orig <path> --candidates <p1> <p2> ... [--sample <path>] [--calibration-file <path.json>]
+          [--preset fast|strong] [--model <id>] [--observer-model <id>] [--single-model]
           [--cross-check] [--classifier-model <id>] [--classifier-threshold <float>] [--json]
 """
 
@@ -35,6 +38,8 @@ import os
 import re
 import sys
 import time
+import urllib.error
+import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -50,6 +55,8 @@ DEFAULT_OBSERVER_MODEL = "mlx-community/Qwen2.5-1.5B-4bit"
 DEFAULT_CLASSIFIER_MODEL = "fakespot-ai/roberta-base-ai-text-detection-v1"
 DEFAULT_CLASSIFIER_THRESHOLD = 0.50
 DEFAULT_MAX_PREFIX_TOKENS = 512
+PANGRAM_TASK_ENDPOINT = "https://text.external-api.pangram.com/task"
+DEFAULT_PANGRAM_ENV_PATH = Path.home() / ".config" / "gan-humanizer" / ".env"
 
 MODEL_PRESETS: Dict[str, Tuple[str, str]] = {
     "fast": (DEFAULT_PERFORMER_MODEL, DEFAULT_OBSERVER_MODEL),
@@ -73,7 +80,18 @@ DEFAULT_THRESHOLDS = {
     "max_rank1000plus_pct": 9.0,       # Above this => REJECT_GIBBERISH (blocks thesaurus salad / broken English)
     "max_ppl_gibberish": 150.0,        # Above this => REJECT_GIBBERISH
     "sweet_spot_ppl_max": 28.0,        # Informational upper bound for natural academic prose (prevents over-cooking)
+    "max_ai_revised_risk": 62.0,       # Axis 2 gate: catches over-compressed / AI-revised prose (0..100)
     "min_words_for_verdict": 15,       # Shorter snippets/headings get SKIP instead of false REJECT
+}
+
+# Domain-general academic priors for Axis 2 (AI-revised stylometric risk)
+DEFAULT_AI_REVISED_PRIORS: Dict[str, float] = {
+    "f_ref": 0.40,
+    "a_ref": 0.055,
+    "w_ref": 5.25,
+    "c_ref": 0.14,
+    "p_ref": 0.18,
+    "hyph_ref": 0.10,
 }
 
 # Academic abbreviations that should not trigger sentence splits
@@ -156,11 +174,17 @@ def split_paragraphs(text: str) -> List[SpanRecord]:
 
 
 def split_sentences(text: str, base_offset: int = 0) -> List[SpanRecord]:
-    """Split text into academic-aware sentences with exact character offsets."""
+    """Split text into academic-, quote-, and citation-aware sentences with exact character offsets.
+
+    Tracks double-quote state strictly within the input string and resets cleanly across
+    paragraph breaks so an unmatched quote in one paragraph never collapses subsequent paragraphs.
+    """
     sentences: List[SpanRecord] = []
     n = len(text)
     sent_start = 0
     i = 0
+    in_curly_dq = False
+    in_straight_dq = False
 
     def emit(start_i: int, end_i: int) -> None:
         chunk = text[start_i:end_i]
@@ -179,29 +203,105 @@ def split_sentences(text: str, base_offset: int = 0) -> List[SpanRecord]:
             )
         )
 
+    def _has_closing_quote_in_para(pos: int, want_curly: bool, want_straight: bool) -> bool:
+        para_end_m = re.search(r"\n\s*\n", text[pos:])
+        limit = pos + para_end_m.start() if para_end_m else n
+        sub = text[pos:limit]
+        if want_curly and "”" in sub:
+            return True
+        if want_straight and '"' in sub:
+            return True
+        return False
+
     while i < n:
         ch = text[i]
+
+        # Reset quote state at paragraph breaks so unmatched quotes stay strictly paragraph-scoped
+        if ch == "\n":
+            m_pb = re.match(r"\n\s*\n", text[i:])
+            if m_pb:
+                in_curly_dq = False
+                in_straight_dq = False
+                i += m_pb.end()
+                continue
+
+        if ch == "“":
+            in_curly_dq = True
+            i += 1
+            continue
+        if ch == "”":
+            in_curly_dq = False
+            i += 1
+            continue
+        if ch == '"':
+            in_straight_dq = not in_straight_dq
+            i += 1
+            continue
+
         if ch in ".!?":
-            # Consume trailing closing quotes/parens/brackets/ellipsis
+            was_in_quote = in_curly_dq or in_straight_dq
+            tmp_curly = in_curly_dq
+            tmp_straight = in_straight_dq
+
+            # Consume trailing closing quotes/parens/brackets/ellipsis while updating quote state
             j = i + 1
             while j < n and text[j] in ".!?\"')]}”’":
+                if text[j] == "”":
+                    tmp_curly = False
+                elif text[j] == '"':
+                    tmp_straight = not tmp_straight
                 j += 1
+
             # Must be followed by whitespace or end of string to be a boundary
             if j == n or text[j].isspace():
-                candidate = text[sent_start:i + 1].strip()
-                # Check if abbreviation or decimal (e.g., 3.14)
+                candidate = text[sent_start : i + 1].strip()
                 is_decimal = ch == "." and i > 0 and i + 1 < n and text[i - 1].isdigit() and text[i + 1].isdigit()
                 is_abbrev = ch == "." and bool(_ABBREV_RE.search(candidate))
-                # Check next non-space char: if lowercase letter and previous ended in period after short token, likely abbrev
+
                 k = j
                 while k < n and text[k].isspace():
                     k += 1
+
+                closed_quote_here = was_in_quote and not (tmp_curly or tmp_straight)
+                still_in_quote = tmp_curly or tmp_straight
+
+                next_is_paren = k < n and text[k] in "(["
                 next_is_lower = k < n and text[k].islower()
-                if not is_decimal and not is_abbrev:
+                paren_citation_follows = False
+                if next_is_paren:
+                    m_par = re.match(r"^(?:\([^)\n]{1,120}\)|\[[^\]\n]{1,60}\])\s*(?:[.!?]|$)", text[k:])
+                    if m_par or re.match(
+                        r"^\([^)\n]*(?:(?:19|20)\d{2}[a-z]?|§\s*\d|pp?\.\s*\d+|\bnote\s+\d+|\bcf\.|\b(?:ibid|ebid)\.)",
+                        text[k:],
+                        re.IGNORECASE,
+                    ):
+                        paren_citation_follows = True
+
+                inside_matched_bang_q = (
+                    ch in "!?"
+                    and still_in_quote
+                    and _has_closing_quote_in_para(j, tmp_curly, tmp_straight)
+                )
+
+                suppress_quote_split = (
+                    (closed_quote_here and (next_is_paren or next_is_lower))
+                    or (ch in "!?" and paren_citation_follows)
+                    or inside_matched_bang_q
+                )
+
+                if not is_decimal and not is_abbrev and not suppress_quote_split:
+                    in_curly_dq = tmp_curly
+                    in_straight_dq = tmp_straight
                     emit(sent_start, j)
                     sent_start = k
                     i = k
                     continue
+
+            in_curly_dq = tmp_curly
+            in_straight_dq = tmp_straight
+            i = j
+            continue
+
         i += 1
 
     if sent_start < n:
@@ -310,7 +410,10 @@ _SYNTAX_OPENER_MAIN_VERBS = frozenset(
         "remains", "requires", "helps", "leads", "makes", "produces", "allows",
         "creates", "causes", "means", "proves", "suggests", "shows", "reduces",
         "increases", "improves", "prevents", "becomes", "takes", "gives", "brings",
-        "provides", "offers", "demands",
+        "provides", "offers", "demands", "misses", "ignores", "overlooks",
+        "solves", "avoids", "explains", "forces", "blocks", "fails", "needs",
+        "means", "yields", "counts", "treats", "eliminates", "guarantees",
+        "confirms", "reveals", "indicates", "generates", "resolves", "undermines",
     }
 )
 _SYNTAX_OPENER_PARENTHETICAL_RE = re.compile(
@@ -725,7 +828,7 @@ def detect_lexical_tells(text: str, prev_text: Optional[str] = None) -> List[str
 
     # 5. Turnitin-calibrated frontier-LLM / AI-revised discourse tells
     # Strip quoted strings so author quotations are never penalized.
-    no_quotes = re.sub(r"[“\"][^”\"]+[”\"]", " QUOTE ", text)
+    no_quotes = re.sub(r"[“\"][^”\"\n]+[”\"]", " QUOTE ", text)
     if _TURNITIN_RHETORICAL_OPENER_RE.match(text.strip()):
         add("turnitin_rhetorical_opener")
     for m_hy in _TURNITIN_COINED_HYPHEN_RE.finditer(no_quotes):
@@ -741,6 +844,23 @@ def detect_lexical_tells(text: str, prev_text: Optional[str] = None) -> List[str
         if _TURNITIN_EPIGRAM_ANTITHESIS_RE.search(s.text.strip()):
             add("turnitin_epigram_antithesis")
             break
+
+    # 6. v0.5.0 domain-general AI-revised discourse & compression tells
+    author_only = _strip_citations_and_quotes(text)
+    if author_only.strip():
+        if _count_binary_contrasts(author_only) >= 1:
+            add("turnitin_binary_contrast")
+        if _count_rule_of_three(author_only) >= 1:
+            add("turnitin_rule_of_three")
+        for s in split_sentences(author_only):
+            if _is_gerund_subject_sentence(s.text):
+                add("turnitin_gerund_subject")
+                break
+        ai_rev = compute_ai_revised_metrics(text)
+        st = ai_rev["stylometrics"]
+        own_wc = len(re.findall(r"[A-Za-z]+(?:['’-][A-Za-z]+)*", author_only))
+        if own_wc >= 15 and st["func_ratio"] < 0.32:
+            add("turnitin_func_deficit")
 
     return tells
 
@@ -792,6 +912,361 @@ def compute_stylometric_stats(text: str) -> Dict[str, float]:
     }
 
 
+_CITATION_PAREN_RE = re.compile(
+    r"\([^)\n]*(?:(?:19|20)\d{2}[a-z]?|§\s*\d|pp?\.\s*\d+|\bnote\s+\d+|\bcf\.|\b(?:ibid|ebid)\.)[^)\n]*\)",
+    re.IGNORECASE,
+)
+_DOUBLE_QUOTED_SPAN_RE = re.compile(r"“[^”]*”|\"[^\"]*\"")
+
+_AI_REV_AUX_WORDS = frozenset(
+    {
+        "am", "is", "are", "was", "were", "be", "been", "being",
+        "have", "has", "had", "do", "does", "did",
+        "can", "could", "will", "would", "shall", "should", "may", "might", "must",
+        "need", "ought", "cannot", "can't", "won't", "don't", "doesn't", "didn't",
+        "isn't", "aren't", "wasn't", "weren't", "hasn't", "haven't", "hadn't",
+        "couldn't", "wouldn't", "shouldn't", "mightn't", "mustn't",
+        "can’t", "won’t", "don’t", "doesn’t", "didn’t", "isn’t", "aren’t",
+        "wasn’t", "weren’t", "hasn’t", "haven’t", "hadn’t", "couldn’t",
+        "wouldn’t", "shouldn’t", "mightn’t", "mustn’t",
+    }
+)
+_AI_REV_DET_WORDS = frozenset(
+    {
+        "the", "a", "an", "this", "that", "these", "those",
+        "my", "your", "his", "her", "its", "our", "their",
+        "some", "any", "no", "every", "each", "either", "neither",
+        "much", "many", "more", "most", "few", "several", "all", "both",
+        "such", "what", "which", "whose", "another",
+    }
+)
+_AI_REV_HEDGE_WORDS = frozenset(
+    {
+        "may", "might", "could", "would", "seem", "seems", "seemed",
+        "appear", "appears", "appeared", "perhaps", "maybe", "possibly",
+        "probably", "likely", "unlikely", "roughly", "somewhat", "largely",
+        "mostly", "partly", "partially", "often", "sometimes", "usually",
+        "typically", "generally", "tend", "tends", "tended", "suggest",
+        "suggests", "suggested", "indicate", "indicates", "argue", "argues",
+        "claim", "claims", "suppose", "assume", "presume", "apparent",
+        "apparently", "plausibly", "plausible", "arguably",
+    }
+)
+_AI_REV_FUNC_WORDS = (
+    _AI_REV_AUX_WORDS
+    | _AI_REV_DET_WORDS
+    | frozenset(
+        {
+            "in", "on", "at", "to", "from", "by", "with", "of", "for", "as",
+            "into", "onto", "upon", "about", "over", "under", "above", "below",
+            "between", "among", "through", "during", "before", "after", "against",
+            "without", "within", "toward", "towards", "across", "around", "behind",
+            "beyond", "near", "off", "out", "up", "down",
+            "and", "or", "but", "nor", "so", "yet", "than",
+            "if", "unless", "until", "while", "although", "though", "since",
+            "because", "whether", "where", "when", "why", "how", "once", "whereas",
+            "not", "very", "too", "only", "just", "also", "even", "still",
+            "already", "now", "then", "here", "there",
+            "i", "me", "mine", "myself", "we", "us", "ours", "ourselves",
+            "you", "yours", "yourself", "he", "him", "himself", "she", "hers",
+            "herself", "it", "itself", "they", "them", "theirs", "themselves",
+            "who", "whom", "whoever", "whatever", "one", "ones", "someone",
+            "anyone", "everyone", "nobody", "nothing", "something", "anything",
+            "everything", "else",
+        }
+    )
+)
+_AI_REV_PRON_OPENERS = frozenset(
+    {"i", "we", "you", "he", "she", "it", "they", "this", "that", "these", "those", "there", "here"}
+)
+_AI_REV_SUB_OPENERS = frozenset(
+    {
+        "if", "when", "while", "since", "because", "although", "though",
+        "unless", "whereas", "even", "once", "given", "whether", "until",
+        "after", "before", "as",
+    }
+)
+_BINARY_CONTRAST_RE = re.compile(
+    r"(?:\brather\s+than\b|\beither\b[^.!?]{1,60}\bor\b|\bboth\b[^.!?]{1,60}\band\b|\bnot\s+(?:just|only|merely)\b|,\s+while\b)",
+    re.IGNORECASE,
+)
+_RULE_OF_THREE_RE = re.compile(
+    r"\b([A-Za-z][A-Za-z0-9'’-]{1,25}(?:\s+[A-Za-z0-9'’-]{1,20}){0,3}),\s+"
+    r"([A-Za-z][A-Za-z0-9'’-]{1,25}(?:\s+[A-Za-z0-9'’-]{1,20}){0,3}),\s+"
+    r"(?:and|or|and/or)\s+"
+    r"([A-Za-z][A-Za-z0-9'’-]{1,25}(?:\s+[A-Za-z0-9'’-]{1,20}){0,3})\b"
+)
+_TRIAD_CLAUSE_STOPWORDS = frozenset(
+    {
+        "if", "when", "while", "because", "although", "though", "since", "that", "which",
+        "who", "whom", "whose", "is", "are", "was", "were", "has", "have", "had",
+        "do", "does", "did", "can", "could", "will", "would", "shall", "should",
+        "may", "might", "must", "however", "therefore", "moreover", "furthermore",
+    }
+)
+_GERUND_SUBJECT_FINITE_VERBS = _SYNTAX_OPENER_MAIN_VERBS | frozenset(
+    {
+        "turns", "leaves", "keeps", "avoids", "solves", "explains", "forces",
+        "blocks", "fails", "needs", "yields", "counts", "treats", "puts", "lets",
+        "removes", "collapses", "preserves", "restores", "undermines", "invites",
+        "misses", "ignores", "overlooks", "eliminates", "guarantees", "confirms",
+        "generates", "resolves",
+    }
+)
+_GERUND_SUBJECT_EXCLUDED = _SYNTAX_OPENER_ING_EXCLUDED | frozenset(
+    {"fighting", "working", "living", "thinking", "looking", "getting", "making"}
+)
+
+
+def _strip_citations_and_quotes(text: str) -> str:
+    """Strip double-quoted spans and narrow citation parentheticals, keeping substantive parentheticals."""
+    # Apply within single-paragraph / newline-bounded chunks so an unmatched quote cannot span paragraphs
+    chunks = re.split(r"(\n\s*\n)", text)
+    cleaned: List[str] = []
+    for idx, ch in enumerate(chunks):
+        if idx % 2 == 1:
+            cleaned.append(ch)
+            continue
+        c = _DOUBLE_QUOTED_SPAN_RE.sub(" ", ch)
+        c = _CITATION_PAREN_RE.sub(" ", c)
+        cleaned.append(c)
+    return "".join(cleaned)
+
+
+def _count_binary_contrasts(author_text: str) -> int:
+    return len(_BINARY_CONTRAST_RE.findall(author_text))
+
+
+def _count_rule_of_three(author_text: str) -> int:
+    count = 0
+    for m in _RULE_OF_THREE_RE.finditer(author_text):
+        parts = [m.group(1), m.group(2), m.group(3)]
+        bad = False
+        for part in parts:
+            ws = [w.lower() for w in re.findall(r"[A-Za-z]+", part)]
+            if not ws or ws[0] in _TRIAD_CLAUSE_STOPWORDS or any(w in _TRIAD_CLAUSE_STOPWORDS for w in ws):
+                bad = True
+                break
+        if not bad:
+            count += 1
+    return count
+
+
+def _is_gerund_subject_sentence(sent_text: str) -> bool:
+    stripped = sent_text.strip()
+    m = re.match(r"^([A-Z][a-z]{2,}ing)\s+([^.;:?!]{1,160}?)(?:[,.;:?!]|$)", stripped)
+    if not m:
+        return False
+    opener = m.group(1).lower()
+    if opener in _GERUND_SUBJECT_EXCLUDED:
+        return False
+    rest_words = [w.lower() for w in re.findall(r"[A-Za-z]+", m.group(2))]
+    return any(w in _GERUND_SUBJECT_FINITE_VERBS for w in rest_words[:14])
+
+
+def _zero_stylometrics() -> Dict[str, float]:
+    return {
+        "func_ratio": 0.0,
+        "aux_ratio": 0.0,
+        "det_ratio": 0.0,
+        "hedge_ratio": 0.0,
+        "mean_word_len": 0.0,
+        "consec_long_ratio": 0.0,
+        "hyphen_per_sent": 0.0,
+        "pron_opener_rate": 0.0,
+        "sub_opener_rate": 0.0,
+        "sent_len_cv": 0.0,
+        "bin_contrast_per_sent": 0.0,
+        "triad_per_sent": 0.0,
+        "gerund_opener_rate": 0.0,
+    }
+
+
+def resolve_ai_revised_priors(
+    priors: Optional[Dict[str, float]] = None,
+    sample_style: Optional[Dict[str, Any]] = None,
+) -> Dict[str, float]:
+    """Resolve Axis 2 reference priors: defaults -> calibration-file overrides -> clamped sample shifts."""
+    resolved = dict(DEFAULT_AI_REVISED_PRIORS)
+    if priors:
+        for k, v in priors.items():
+            if k in resolved and v is not None:
+                resolved[k] = float(v)
+    if sample_style:
+        src = sample_style.get("stylometrics", sample_style)
+        if src.get("func_ratio") is not None:
+            resolved["f_ref"] = round(float(np.clip(float(src["func_ratio"]), 0.34, 0.45)), 4)
+        if src.get("aux_ratio") is not None:
+            resolved["a_ref"] = round(float(np.clip(float(src["aux_ratio"]), 0.04, 0.08)), 4)
+        if src.get("mean_word_len") is not None:
+            resolved["w_ref"] = round(float(np.clip(float(src["mean_word_len"]), 4.9, 5.6)), 4)
+        if src.get("consec_long_ratio") is not None:
+            resolved["c_ref"] = round(float(np.clip(float(src["consec_long_ratio"]), 0.10, 0.18)), 4)
+        if src.get("pron_opener_rate") is not None:
+            resolved["p_ref"] = round(float(np.clip(float(src["pron_opener_rate"]), 0.10, 0.25)), 4)
+    return resolved
+
+
+def compute_ai_revised_metrics(
+    text: str,
+    sample_style: Optional[Dict[str, Any]] = None,
+    span_metrics: Optional[Dict[str, Any]] = None,
+    priors: Optional[Dict[str, float]] = None,
+    sweet_spot_ppl_max: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Compute domain-general author-prose stylometrics and AI-revised risk (0..100)."""
+    paras = [p for p in split_paragraphs(text) if p.is_prose]
+    if not paras:
+        return {"stylometrics": _zero_stylometrics(), "ai_revised_risk": 0.0}
+
+    author_paras: List[str] = []
+    sent_lens: List[int] = []
+    for p in paras:
+        for s in split_sentences(p.text):
+            wc = count_words(s.text)
+            if wc > 0:
+                sent_lens.append(wc)
+        stripped_p = _strip_citations_and_quotes(p.text)
+        stripped_p = re.sub(r"\s+", " ", stripped_p).strip()
+        if stripped_p:
+            author_paras.append(stripped_p)
+
+    author_text = "\n\n".join(author_paras)
+    own_words = re.findall(r"[A-Za-z]+(?:['’-][A-Za-z]+)*", author_text)
+    if not own_words:
+        return {"stylometrics": _zero_stylometrics(), "ai_revised_risk": 0.0}
+
+    n_words = len(own_words)
+    low_words = [w.lower() for w in own_words]
+    func_ratio = sum(1 for w in low_words if w in _AI_REV_FUNC_WORDS) / n_words
+    aux_ratio = sum(1 for w in low_words if w in _AI_REV_AUX_WORDS) / n_words
+    det_ratio = sum(1 for w in low_words if w in _AI_REV_DET_WORDS) / n_words
+    hedge_ratio = sum(1 for w in low_words if w in _AI_REV_HEDGE_WORDS) / n_words
+    mean_word_len = sum(len(w) for w in own_words) / n_words
+    consec_long_ratio = (
+        sum(1 for idx in range(n_words - 1) if len(own_words[idx]) >= 6 and len(own_words[idx + 1]) >= 6)
+        / (n_words - 1)
+        if n_words >= 2
+        else 0.0
+    )
+
+    if len(sent_lens) >= 2 and float(np.mean(sent_lens)) > 0:
+        sent_len_cv = float(np.std(sent_lens, ddof=0) / np.mean(sent_lens))
+    else:
+        sent_len_cv = 0.0
+
+    author_sents: List[str] = []
+    for ap in author_paras:
+        for s in split_sentences(ap):
+            if count_words(s.text) > 0:
+                author_sents.append(s.text)
+
+    n_asents = max(1, len(author_sents))
+    pron_openers = 0
+    sub_openers = 0
+    gerund_openers = 0
+    for s_txt in author_sents:
+        m_first = re.match(r"^[\s\x22“'‘(\[—-]*([A-Za-z]+)", s_txt)
+        if not m_first:
+            continue
+        fw = m_first.group(1)
+        fw_low = fw.lower()
+        if fw_low in _AI_REV_PRON_OPENERS:
+            pron_openers += 1
+        if fw_low in _AI_REV_SUB_OPENERS:
+            sub_openers += 1
+        if (
+            fw[0].isupper()
+            and len(fw) >= 5
+            and fw_low.endswith("ing")
+            and fw_low not in _SYNTAX_OPENER_ING_EXCLUDED
+            and (_detect_syntax_opener_participle(s_txt) is not None or _is_gerund_subject_sentence(s_txt))
+        ):
+            gerund_openers += 1
+
+    pron_opener_rate = pron_openers / n_asents if author_sents else 0.0
+    sub_opener_rate = sub_openers / n_asents if author_sents else 0.0
+    gerund_opener_rate = gerund_openers / n_asents if author_sents else 0.0
+
+    hyphen_matches = re.findall(r"\b[A-Za-z]{2,}(?:-[A-Za-z]{2,})+\b", author_text)
+    hyphen_per_sent = len(hyphen_matches) / n_asents if author_sents else 0.0
+    bin_contrast_per_sent = _count_binary_contrasts(author_text) / n_asents if author_sents else 0.0
+    triad_per_sent = _count_rule_of_three(author_text) / n_asents if author_sents else 0.0
+
+    stylometrics = {
+        "func_ratio": round(float(func_ratio), 4),
+        "aux_ratio": round(float(aux_ratio), 4),
+        "det_ratio": round(float(det_ratio), 4),
+        "hedge_ratio": round(float(hedge_ratio), 4),
+        "mean_word_len": round(float(mean_word_len), 4),
+        "consec_long_ratio": round(float(consec_long_ratio), 4),
+        "hyphen_per_sent": round(float(hyphen_per_sent), 4),
+        "pron_opener_rate": round(float(pron_opener_rate), 4),
+        "sub_opener_rate": round(float(sub_opener_rate), 4),
+        "sent_len_cv": round(float(sent_len_cv), 4),
+        "bin_contrast_per_sent": round(float(bin_contrast_per_sent), 4),
+        "triad_per_sent": round(float(triad_per_sent), 4),
+        "gerund_opener_rate": round(float(gerund_opener_rate), 4),
+    }
+
+    ref = resolve_ai_revised_priors(priors=priors, sample_style=sample_style)
+    func_def = float(np.clip((ref["f_ref"] - func_ratio) / 0.16, 0.0, 1.0))
+    aux_def = float(np.clip((ref["a_ref"] - aux_ratio) / 0.045, 0.0, 1.0))
+    wlen_exc = float(np.clip((mean_word_len - ref["w_ref"]) / 0.90, 0.0, 1.0))
+    clong_exc = float(np.clip((consec_long_ratio - ref["c_ref"]) / 0.12, 0.0, 1.0))
+    pron_def = float(np.clip((ref["p_ref"] - pron_opener_rate) / 0.16, 0.0, 1.0))
+    hyph_exc = float(np.clip((hyphen_per_sent - ref["hyph_ref"]) / 0.65, 0.0, 1.0))
+    disc_tells = float(
+        np.clip(bin_contrast_per_sent * 2.5 + triad_per_sent * 3.0 + gerund_opener_rate * 2.0, 0.0, 1.0)
+    )
+
+    base = (
+        0.24 * func_def
+        + 0.18 * aux_def
+        + 0.14 * wlen_exc
+        + 0.14 * clong_exc
+        + 0.10 * pron_def
+        + 0.10 * hyph_exc
+        + 0.10 * disc_tells
+    ) * 100.0
+
+    if span_metrics is not None:
+        rank1k = float(span_metrics.get("rank1000plus_pct") or 0.0)
+        ppl_val = span_metrics.get("ppl")
+        ss_max = float(
+            sweet_spot_ppl_max if sweet_spot_ppl_max is not None else DEFAULT_THRESHOLDS["sweet_spot_ppl_max"]
+        )
+        if rank1k > 2.5 and ((ppl_val is not None and float(ppl_val) > ss_max) or func_ratio < 0.32):
+            base += 8.0
+
+    ai_revised_risk = round(float(np.clip(base, 0.0, 100.0)), 2)
+    return {
+        "stylometrics": stylometrics,
+        "ai_revised_risk": ai_revised_risk,
+    }
+
+
+def load_calibration_file(path_str: str) -> Tuple[Dict[str, float], Dict[str, float]]:
+    """Load optional calibration JSON with `thresholds` and/or `priors` overrides."""
+    p = Path(path_str)
+    if not p.exists():
+        raise FileNotFoundError(f"Calibration file not found: {path_str}")
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("Calibration file must contain a JSON object")
+    thresh_overrides: Dict[str, float] = {}
+    prior_overrides: Dict[str, float] = {}
+    if isinstance(raw.get("thresholds"), dict):
+        for k, v in raw["thresholds"].items():
+            if k in DEFAULT_THRESHOLDS and v is not None:
+                thresh_overrides[k] = float(v)
+    if isinstance(raw.get("priors"), dict):
+        for k, v in raw["priors"].items():
+            if k in DEFAULT_AI_REVISED_PRIORS and v is not None:
+                prior_overrides[k] = float(v)
+    return thresh_overrides, prior_overrides
+
+
 def compute_stylometric_distance(
     target_doc: Dict[str, Any],
     target_style: Dict[str, float],
@@ -820,13 +1295,45 @@ def compute_stylometric_distance(
     s_ttr = float(sample_baseline.get("ttr", 0.0))
     d_ttr = round(t_ttr - s_ttr, 4)
 
+    t_stylo = target_doc.get("stylometrics") or target_style.get("stylometrics") or target_style
+    s_stylo = sample_baseline.get("stylometrics") or sample_baseline
+
+    def _pair_delta(key: str) -> Optional[Dict[str, float]]:
+        if key in t_stylo and key in s_stylo and t_stylo[key] is not None and s_stylo[key] is not None:
+            tv = round(float(t_stylo[key]), 4)
+            sv = round(float(s_stylo[key]), 4)
+            return {"target": tv, "sample": sv, "delta": round(tv - sv, 4)}
+        return None
+
+    extra_fields: Dict[str, Any] = {}
+    for k in (
+        "func_ratio",
+        "aux_ratio",
+        "mean_word_len",
+        "consec_long_ratio",
+        "hyphen_per_sent",
+        "pron_opener_rate",
+        "sent_len_cv",
+    ):
+        pd = _pair_delta(k)
+        if pd is not None:
+            extra_fields[k] = pd
+
     ppl_str = f"{ppl_delta:+.2f}" if ppl_delta is not None else "n/a"
     top10_str = f"{top10_delta:+.2f}pp" if top10_delta is not None else "n/a"
+    extra_summary = ""
+    if "func_ratio" in extra_fields and "aux_ratio" in extra_fields:
+        fr = extra_fields["func_ratio"]
+        ar = extra_fields["aux_ratio"]
+        extra_summary = (
+            f", func {fr['target']:.3f} vs {fr['sample']:.3f} ({fr['delta']:+.3f}), "
+            f"aux {ar['target']:.3f} vs {ar['sample']:.3f} ({ar['delta']:+.3f})"
+        )
     summary = (
         f"vs sample: PPL {ppl_str}, Top-10% {top10_str}, "
         f"sent_len {t_mean:.1f}±{t_std:.1f} vs {s_mean:.1f}±{s_std:.1f} "
         f"(delta {d_mean:+.1f}/{d_std:+.1f}), "
-        f"TTR {t_ttr:.3f} vs {s_ttr:.3f} (delta {d_ttr:+.3f})"
+        f"TTR {t_ttr:.3f} vs {s_ttr:.3f} (delta {d_ttr:+.3f}){extra_summary}"
     )
 
     return {
@@ -835,6 +1342,7 @@ def compute_stylometric_distance(
         "sentence_len_mean": {"target": t_mean, "sample": s_mean, "delta": d_mean},
         "sentence_len_std": {"target": t_std, "sample": s_std, "delta": d_std},
         "ttr": {"target": t_ttr, "sample": s_ttr, "delta": d_ttr},
+        **extra_fields,
         "summary": summary,
     }
 
@@ -955,6 +1463,9 @@ class MLXDetectorEngine:
                 "nll_perf": np.zeros(0, dtype=np.float32),
                 "nll_obs": np.zeros(0, dtype=np.float32),
                 "xppl": np.zeros(0, dtype=np.float32),
+                "var_obs": np.zeros(0, dtype=np.float32),
+                "mu_perf": np.zeros(0, dtype=np.float32),
+                "var_perf": np.zeros(0, dtype=np.float32),
                 "ranks": np.zeros(0, dtype=np.int32),
             }
 
@@ -963,6 +1474,9 @@ class MLXDetectorEngine:
         nll_perf = np.full(m, np.nan, dtype=np.float32)
         nll_obs = np.full(m, np.nan, dtype=np.float32)
         xppl = np.full(m, np.nan, dtype=np.float32)
+        var_obs = np.full(m, np.nan, dtype=np.float32)
+        mu_perf = np.full(m, np.nan, dtype=np.float32)
+        var_perf = np.full(m, np.nan, dtype=np.float32)
         ranks = np.full(m, -1, dtype=np.int32)
 
         # Build overlapping chunks covering token_ids[0..n]
@@ -1018,27 +1532,40 @@ class MLXDetectorEngine:
                 tgt_logit = mx.take_along_axis(lp, tgt_idx, axis=-1)
                 b_ranks = mx.sum(lp > tgt_logit, axis=-1).astype(mx.int32)
 
+                # Self-curvature analytical expectation and variance under P_perf
+                p_p = mx.exp(log_p)
+                b_mu_perf = mx.sum(p_p * log_p, axis=-1)
+                diff_p = log_p - b_mu_perf[:, None]
+                b_var_perf = mx.maximum(0.0, mx.sum(p_p * (diff_p * diff_p), axis=-1))
+
                 if lo_full is not None:
                     lo = lo_full[b_start:b_end, :].astype(mx.float32)
                     lse_o = mx.logsumexp(lo, axis=-1, keepdims=True)
                     log_o = lo - lse_o
                     p_o = mx.exp(log_o)
                     b_nll_obs = -mx.take_along_axis(log_o, tgt_idx, axis=-1)[:, 0]
-                    # Cross-entropy H(P_obs, P_perf) = -sum_v P_obs(v) log P_perf(v)
-                    b_xppl = -mx.sum(p_o * log_p, axis=-1)
-                    mx.eval(b_nll_perf, b_ranks, b_nll_obs, b_xppl)
+                    # Cross-entropy H(P_obs, P_perf) = -sum_v P_obs(v) log P_perf(v) = -mu_obs
+                    b_mu_obs = mx.sum(p_o * log_p, axis=-1)
+                    b_xppl = -b_mu_obs
+                    diff_o = log_p - b_mu_obs[:, None]
+                    b_var_obs = mx.maximum(0.0, mx.sum(p_o * (diff_o * diff_o), axis=-1))
+                    mx.eval(b_nll_perf, b_ranks, b_mu_perf, b_var_perf, b_nll_obs, b_xppl, b_var_obs)
                 else:
                     b_nll_obs = None
                     b_xppl = None
-                    mx.eval(b_nll_perf, b_ranks)
+                    b_var_obs = None
+                    mx.eval(b_nll_perf, b_ranks, b_mu_perf, b_var_perf)
 
                 g_start = c_start + b_start
                 g_end = c_start + b_end
                 nll_perf[g_start:g_end] = np.array(b_nll_perf, dtype=np.float32)
                 ranks[g_start:g_end] = np.array(b_ranks, dtype=np.int32)
-                if b_nll_obs is not None and b_xppl is not None:
+                mu_perf[g_start:g_end] = np.array(b_mu_perf, dtype=np.float32)
+                var_perf[g_start:g_end] = np.array(b_var_perf, dtype=np.float32)
+                if b_nll_obs is not None and b_xppl is not None and b_var_obs is not None:
                     nll_obs[g_start:g_end] = np.array(b_nll_obs, dtype=np.float32)
                     xppl[g_start:g_end] = np.array(b_xppl, dtype=np.float32)
+                    var_obs[g_start:g_end] = np.array(b_var_obs, dtype=np.float32)
 
             # Release per-chunk GPU buffers promptly
             del lp_full, lo_full, x, targets_chunk
@@ -1047,6 +1574,9 @@ class MLXDetectorEngine:
             "nll_perf": nll_perf,
             "nll_obs": nll_obs,
             "xppl": xppl,
+            "var_obs": var_obs,
+            "mu_perf": mu_perf,
+            "var_perf": var_perf,
             "ranks": ranks,
         }
 
@@ -1073,6 +1603,8 @@ class MLXDetectorEngine:
                 "word_count": word_count,
                 "token_count": 0,
                 "binoculars_score": None,
+                "fast_detect_z": None,
+                "self_curvature_z": None,
                 "ppl": None,
                 "base_ppl": None,
                 "log_ppl": None,
@@ -1108,6 +1640,27 @@ class MLXDetectorEngine:
             bino = None
 
         total_t = len(rk)
+
+        # Analytical Fast-DetectGPT conditional curvature z-scores (with token_count < 4 / var <= 1e-9 guards)
+        self_curvature_z: Optional[float] = None
+        if total_t >= 4 and "mu_perf" in arrays and "var_perf" in arrays:
+            mu_p_arr = arrays["mu_perf"][idx_arr]
+            var_p_arr = arrays["var_perf"][idx_arr]
+            if np.all(np.isfinite(mu_p_arr)) and np.all(np.isfinite(var_p_arr)):
+                sum_var_p = float(np.sum(var_p_arr))
+                if sum_var_p > 1e-9:
+                    diff_p = float(np.sum(-nll_p - mu_p_arr))
+                    self_curvature_z = round(diff_p / math.sqrt(sum_var_p), 4)
+
+        fast_detect_z: Optional[float] = None
+        if not self.single_model and total_t >= 4 and "var_obs" in arrays:
+            var_o_arr = arrays["var_obs"][idx_arr]
+            if np.all(np.isfinite(xp)) and np.all(np.isfinite(var_o_arr)):
+                sum_var_o = float(np.sum(var_o_arr))
+                if sum_var_o > 1e-9:
+                    diff_o = float(np.sum(xp - nll_p))
+                    fast_detect_z = round(diff_o / math.sqrt(sum_var_o), 4)
+
         top10_pct = float(np.sum(rk < 10) * 100.0 / total_t)
         r11_100_pct = float(np.sum((rk >= 10) & (rk < 100)) * 100.0 / total_t)
         r101_1000_pct = float(np.sum((rk >= 100) & (rk < 1000)) * 100.0 / total_t)
@@ -1206,6 +1759,8 @@ class MLXDetectorEngine:
             "word_count": word_count,
             "token_count": total_t,
             "binoculars_score": round(bino, 4) if bino is not None else None,
+            "fast_detect_z": fast_detect_z,
+            "self_curvature_z": self_curvature_z,
             "ppl": round(ppl, 2),
             "base_ppl": round(base_ppl, 2) if base_ppl is not None else None,
             "log_ppl": round(mean_nll_p, 4),
@@ -1221,12 +1776,30 @@ class MLXDetectorEngine:
             "longest_top10_runs": longest_runs,
         }
 
+    def _compute_predictability_risk(self, metrics: Dict[str, Any]) -> float:
+        bino = metrics["binoculars_score"]
+        ppl = metrics["ppl"]
+        top10 = metrics["top10_pct"]
+        ppl_std = metrics["sentence_ppl_std"] if metrics["sentence_ppl_std"] is not None else 8.0
+
+        top10_risk = float(np.clip((top10 - 68.0) / (94.0 - 68.0), 0.0, 1.0))
+        ppl_risk = float(np.clip((22.0 - ppl) / (22.0 - 4.0), 0.0, 1.0))
+        burst_risk = float(np.clip((10.0 - ppl_std) / (10.0 - 1.5), 0.0, 1.0))
+
+        if bino is not None:
+            bino_risk = float(np.clip((1.02 - bino) / (1.02 - 0.65), 0.0, 1.0))
+            pred_risk = (0.42 * ppl_risk + 0.34 * top10_risk + 0.16 * bino_risk + 0.08 * burst_risk) * 100.0
+        else:
+            pred_risk = (0.48 * ppl_risk + 0.40 * top10_risk + 0.12 * burst_risk) * 100.0
+        return round(float(pred_risk), 2)
+
     def classify_metrics(
         self,
         metrics: Dict[str, Any],
         thresholds: Dict[str, float],
     ) -> Tuple[str, List[str], float]:
         """
+        Unified two-axis verdict: Axis 1 (predictability_risk) + Axis 2 (ai_revised_risk).
         Return (verdict, reasons, ai_risk_score [0..100]).
         Verdicts: PASS, REJECT_AI, REJECT_GIBBERISH, SKIP.
         """
@@ -1247,25 +1820,17 @@ class MLXDetectorEngine:
         if reasons:
             return "REJECT_GIBBERISH", reasons, 100.0
 
-        # 2. Compute continuous AI risk score (0 = clearly human, 100 = strongly AI)
+        # 2. Compute Axis 1 (predictability_risk) and Axis 2 (ai_revised_risk)
         bino = metrics["binoculars_score"]
         ppl = metrics["ppl"]
         top10 = metrics["top10_pct"]
         ppl_std = metrics["sentence_ppl_std"] if metrics["sentence_ppl_std"] is not None else 8.0
 
-        # Normalize empirical full-context components into [0, 1] risk
-        top10_risk = float(np.clip((top10 - 68.0) / (94.0 - 68.0), 0.0, 1.0))
-        ppl_risk = float(np.clip((22.0 - ppl) / (22.0 - 4.0), 0.0, 1.0))
-        burst_risk = float(np.clip((10.0 - ppl_std) / (10.0 - 1.5), 0.0, 1.0))
+        pred_risk = self._compute_predictability_risk(metrics)
+        ai_rev_risk = round(float(metrics.get("ai_revised_risk") or 0.0), 2)
+        ai_risk = round(max(pred_risk, ai_rev_risk), 2)
 
-        if bino is not None:
-            bino_risk = float(np.clip((1.02 - bino) / (1.02 - 0.65), 0.0, 1.0))
-            ai_risk = (0.42 * ppl_risk + 0.34 * top10_risk + 0.16 * bino_risk + 0.08 * burst_risk) * 100.0
-        else:
-            ai_risk = (0.48 * ppl_risk + 0.40 * top10_risk + 0.12 * burst_risk) * 100.0
-        ai_risk = round(float(ai_risk), 2)
-
-        # 3. Hard AI rejection rules (empirically calibrated)
+        # 3. Axis 1 hard AI rejection rules (empirically calibrated)
         if bino is not None and bino < thresholds["min_binoculars"]:
             reasons.append(
                 f"binoculars_score={bino:.4f} < {thresholds['min_binoculars']:.4f}"
@@ -1288,18 +1853,37 @@ class MLXDetectorEngine:
                     f"low ppl={ppl:.2f} (< {thresholds['min_ppl_compound']:.1f}) with flat burstiness (sentence_ppl_std={ppl_std:.2f} < {thresholds['min_sentence_ppl_std']:.1f})"
                 )
 
+        # 4. Axis 2 AI-revised gate (catches Goodharted high-PPL compressed prose)
+        max_ai_rev = float(thresholds.get("max_ai_revised_risk", DEFAULT_THRESHOLDS["max_ai_revised_risk"]))
+        if ai_rev_risk >= max_ai_rev:
+            reasons.append(
+                f"ai_revised_risk={ai_rev_risk:.1f} >= {max_ai_rev:.1f}"
+            )
+
         if reasons:
             return "REJECT_AI", reasons, ai_risk
         return "PASS", [], ai_risk
 
-    def calibrate_from_sample(self, sample_text: str) -> Tuple[Dict[str, float], Dict[str, Any]]:
-        """Score a user-provided human writing sample and derive calibrated thresholds."""
+    def calibrate_from_sample(
+        self,
+        sample_text: str,
+        base_thresholds: Optional[Dict[str, float]] = None,
+        base_priors: Optional[Dict[str, float]] = None,
+    ) -> Tuple[Dict[str, float], Dict[str, Any]]:
+        """Score a user-provided human writing sample and derive bounded calibrated thresholds & priors."""
         thresholds = dict(DEFAULT_THRESHOLDS)
+        if base_thresholds:
+            thresholds.update(base_thresholds)
+        priors = dict(DEFAULT_AI_REVISED_PRIORS)
+        if base_priors:
+            priors.update(base_priors)
+
         base_report = self.analyze_text(
             sample_text,
             thresholds=thresholds,
             window_sentences=5,
             window_stride=2,
+            priors=priors,
         )
         doc = base_report["document"]
         sample_bino = doc["binoculars_score"]
@@ -1312,35 +1896,40 @@ class MLXDetectorEngine:
         # Shift thresholds conservatively toward the user's real prose baseline
         # while enforcing anti-abuse guardrails so AI-flat or gibberish prose cannot pass.
         if sample_bino is not None:
-            cal_bino = min(DEFAULT_THRESHOLDS["min_binoculars"], sample_bino * 0.88)
+            cal_bino = min(thresholds["min_binoculars"], sample_bino * 0.88)
             thresholds["min_binoculars"] = round(max(0.76, min(0.90, cal_bino)), 4)
 
         if sample_ppl is not None:
-            cal_hard = min(DEFAULT_THRESHOLDS["min_ppl_hard"], sample_ppl * 0.78)
-            cal_comp = min(DEFAULT_THRESHOLDS["min_ppl_compound"], sample_ppl * 0.90)
+            cal_hard = min(thresholds["min_ppl_hard"], sample_ppl * 0.78)
+            cal_comp = min(thresholds["min_ppl_compound"], sample_ppl * 0.90)
             thresholds["min_ppl_hard"] = round(max(7.5, min(14.0, cal_hard)), 2)
             thresholds["min_ppl_compound"] = round(max(9.0, min(16.0, cal_comp)), 2)
             thresholds["sweet_spot_ppl_max"] = round(max(24.0, min(45.0, sample_ppl * 1.65)), 2)
 
         if sample_top10 is not None:
-            cal_comp_t10 = max(DEFAULT_THRESHOLDS["max_top10_compound"], sample_top10 + 2.5)
-            cal_hard_t10 = max(DEFAULT_THRESHOLDS["hard_max_top10_pct"], sample_top10 + 5.0)
+            cal_comp_t10 = max(thresholds["max_top10_compound"], sample_top10 + 2.5)
+            cal_hard_t10 = max(thresholds["hard_max_top10_pct"], sample_top10 + 5.0)
             thresholds["max_top10_compound"] = round(max(76.0, min(85.0, cal_comp_t10)), 2)
             thresholds["hard_max_top10_pct"] = round(max(80.0, min(88.0, cal_hard_t10)), 2)
 
         if sample_purple is not None:
-            cal_purple = max(DEFAULT_THRESHOLDS["max_rank1000plus_pct"], sample_purple * 1.45 + 2.0)
+            cal_purple = max(thresholds["max_rank1000plus_pct"], sample_purple * 1.45 + 2.0)
             thresholds["max_rank1000plus_pct"] = round(max(9.0, min(15.0, cal_purple)), 2)
 
         if sample_ppl_std is not None and sample_ppl_std > 0:
-            cal_std = min(DEFAULT_THRESHOLDS["min_sentence_ppl_std"], sample_ppl_std * 0.60)
+            cal_std = min(thresholds["min_sentence_ppl_std"], sample_ppl_std * 0.60)
             thresholds["min_sentence_ppl_std"] = round(max(2.5, min(8.0, cal_std)), 2)
 
         sample_style = compute_stylometric_stats(sample_text)
+        sample_stylo = doc.get("stylometrics") or compute_ai_revised_metrics(sample_text, priors=priors)["stylometrics"]
+        calibrated_priors = resolve_ai_revised_priors(priors=priors, sample_style=sample_stylo)
+
         sample_summary = {
             "word_count": doc["word_count"],
             "token_count": doc["token_count"],
             "binoculars_score": sample_bino,
+            "fast_detect_z": doc.get("fast_detect_z"),
+            "self_curvature_z": doc.get("self_curvature_z"),
             "ppl": sample_ppl,
             "base_ppl": doc["base_ppl"],
             "top10_pct": sample_top10,
@@ -1350,6 +1939,9 @@ class MLXDetectorEngine:
             "sentence_len_mean": sample_style["sentence_len_mean"],
             "sentence_len_std": sample_style["sentence_len_std"],
             "ttr": sample_style["ttr"],
+            "stylometrics": sample_stylo,
+            "calibrated_priors": calibrated_priors,
+            "ai_revised_risk": doc.get("ai_revised_risk", 0.0),
         }
         return thresholds, sample_summary
 
@@ -1360,6 +1952,8 @@ class MLXDetectorEngine:
         window_sentences: int = 5,
         window_stride: int = 2,
         prefix_text: str = "",
+        priors: Optional[Dict[str, float]] = None,
+        sample_style: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Run full document + per-paragraph + Turnitin-style sliding-window scoring.
 
@@ -1414,12 +2008,17 @@ class MLXDetectorEngine:
                         "verdict": "SKIP",
                         "reasons": ["Non-prose markdown heading/delimiter"],
                         "ai_risk_score": 0.0,
+                        "predictability_risk": 0.0,
+                        "ai_revised_risk": 0.0,
+                        "stylometrics": _zero_stylometrics(),
                         "sweet_spot_warning": False,
                         "lexical_tells": [],
                         "echo_overlap_with_prev": 0.0,
                         "word_count": count_words(p.text),
                         "token_count": 0,
                         "binoculars_score": None,
+                        "fast_detect_z": None,
+                        "self_curvature_z": None,
                         "ppl": None,
                         "base_ppl": None,
                         "top10_pct": None,
@@ -1439,6 +2038,7 @@ class MLXDetectorEngine:
             for s in p_sents:
                 all_prose_sentences.append((p.index, s))
 
+            sweet_spot_max = float(active_thresholds.get("sweet_spot_ppl_max", DEFAULT_THRESHOLDS["sweet_spot_ppl_max"]))
             metrics = self._compute_span_metrics(
                 text=combined_text,
                 token_ids=token_ids,
@@ -1448,14 +2048,36 @@ class MLXDetectorEngine:
                 span_end=p.end_char,
                 sentences_in_span=p_sents,
             )
+            p_ai_rev = compute_ai_revised_metrics(
+                p.text,
+                sample_style=sample_style,
+                span_metrics=metrics,
+                priors=priors,
+                sweet_spot_ppl_max=sweet_spot_max,
+            )
+            metrics["stylometrics"] = p_ai_rev["stylometrics"]
+            metrics["ai_revised_risk"] = p_ai_rev["ai_revised_risk"]
+            metrics["predictability_risk"] = (
+                self._compute_predictability_risk(metrics)
+                if (metrics["token_count"] >= 10 and metrics["word_count"] >= active_thresholds["min_words_for_verdict"] and metrics["ppl"] is not None)
+                else 0.0
+            )
             verdict, reasons, ai_risk = self.classify_metrics(metrics, active_thresholds)
-            sweet_spot_max = float(active_thresholds.get("sweet_spot_ppl_max", DEFAULT_THRESHOLDS["sweet_spot_ppl_max"]))
             sweet_spot_warning = bool(
                 verdict == "PASS" and metrics["ppl"] is not None and metrics["ppl"] > sweet_spot_max
             )
             lexical_tells = detect_lexical_tells(p.text, prev_prose_text)
             if sweet_spot_warning and "turnitin_overcooked_compression" not in lexical_tells:
                 lexical_tells.append("turnitin_overcooked_compression")
+            if (
+                metrics["rank1000plus_pct"] > 2.5
+                and (
+                    (metrics["ppl"] is not None and metrics["ppl"] > sweet_spot_max)
+                    or metrics["stylometrics"]["func_ratio"] < 0.32
+                )
+                and "turnitin_overcooked_jagged" not in lexical_tells
+            ):
+                lexical_tells.append("turnitin_overcooked_jagged")
             echo_overlap = compute_echo_overlap(p.text, prev_prose_text)
             prev_prose_text = p.text
             para_results.append(
@@ -1498,6 +2120,22 @@ class MLXDetectorEngine:
                     span_end=w_end_char,
                     sentences_in_span=w_sents,
                 )
+                w_text = combined_text[w_start_char:w_end_char]
+                w_sweet_max = float(active_thresholds.get("sweet_spot_ppl_max", DEFAULT_THRESHOLDS["sweet_spot_ppl_max"]))
+                w_ai_rev = compute_ai_revised_metrics(
+                    w_text,
+                    sample_style=sample_style,
+                    span_metrics=w_metrics,
+                    priors=priors,
+                    sweet_spot_ppl_max=w_sweet_max,
+                )
+                w_metrics["stylometrics"] = w_ai_rev["stylometrics"]
+                w_metrics["ai_revised_risk"] = w_ai_rev["ai_revised_risk"]
+                w_metrics["predictability_risk"] = (
+                    self._compute_predictability_risk(w_metrics)
+                    if (w_metrics["token_count"] >= 10 and w_metrics["word_count"] >= active_thresholds["min_words_for_verdict"] and w_metrics["ppl"] is not None)
+                    else 0.0
+                )
                 w_verdict, w_reasons, w_risk = self.classify_metrics(w_metrics, active_thresholds)
                 window_results.append(
                     {
@@ -1512,6 +2150,7 @@ class MLXDetectorEngine:
                 )
 
         # Whole-target metrics (strictly excludes prefix_text)
+        sweet_spot_max = float(active_thresholds.get("sweet_spot_ppl_max", DEFAULT_THRESHOLDS["sweet_spot_ppl_max"]))
         doc_metrics = self._compute_span_metrics(
             text=combined_text,
             token_ids=token_ids,
@@ -1521,8 +2160,21 @@ class MLXDetectorEngine:
             span_end=len(combined_text),
             sentences_in_span=[item[1] for item in all_prose_sentences],
         )
+        doc_ai_rev = compute_ai_revised_metrics(
+            text,
+            sample_style=sample_style,
+            span_metrics=doc_metrics,
+            priors=priors,
+            sweet_spot_ppl_max=sweet_spot_max,
+        )
+        doc_metrics["stylometrics"] = doc_ai_rev["stylometrics"]
+        doc_metrics["ai_revised_risk"] = doc_ai_rev["ai_revised_risk"]
+        doc_metrics["predictability_risk"] = (
+            self._compute_predictability_risk(doc_metrics)
+            if (doc_metrics["token_count"] >= 10 and doc_metrics["word_count"] >= active_thresholds["min_words_for_verdict"] and doc_metrics["ppl"] is not None)
+            else 0.0
+        )
         doc_verdict, doc_reasons, doc_risk = self.classify_metrics(doc_metrics, active_thresholds)
-        sweet_spot_max = float(active_thresholds.get("sweet_spot_ppl_max", DEFAULT_THRESHOLDS["sweet_spot_ppl_max"]))
         doc_sweet_spot_warning = bool(
             doc_verdict == "PASS" and doc_metrics["ppl"] is not None and doc_metrics["ppl"] > sweet_spot_max
         )
@@ -1582,8 +2234,12 @@ class MLXDetectorEngine:
         }
 
 
-class RoBERTaClassifierEngine:
-    """Heterogeneous RoBERTa/DeBERTa sequence-classification AI detector (independent of MLX Qwen)."""
+class SequenceClassifierEngine:
+    """Heterogeneous RoBERTa/DeBERTa/Desklib sequence-classification AI detector (independent of MLX Qwen).
+
+    Supports single models, custom DesklibAIDetectionModel (mean-pooling + 1-logit sigmoid head),
+    and comma-separated multi-model ensembles averaged by probability.
+    """
 
     def __init__(
         self,
@@ -1592,7 +2248,10 @@ class RoBERTaClassifierEngine:
         max_length: int = 510,
         chunk_stride: int = 256,
     ) -> None:
-        self.model_id = model_id
+        self.model_ids = [m.strip() for m in str(model_id).split(",") if m.strip()]
+        if not self.model_ids:
+            raise ValueError("classifier model_id cannot be empty")
+        self.model_id = ",".join(self.model_ids)
         self.threshold = float(threshold)
         self.max_length = max_length
         self.chunk_stride = chunk_stride
@@ -1600,7 +2259,8 @@ class RoBERTaClassifierEngine:
         t0 = time.perf_counter()
         try:
             import torch
-            from transformers import AutoModelForSequenceClassification, AutoTokenizer
+            import torch.nn as nn
+            from transformers import AutoConfig, AutoModel, AutoModelForSequenceClassification, AutoTokenizer
         except ImportError as exc:
             raise RuntimeError(
                 "Cross-check classifier requires `torch` and `transformers`. "
@@ -1615,32 +2275,68 @@ class RoBERTaClassifierEngine:
         else:
             self.device = "cpu"
 
+        class _DesklibAIDetectionModel(nn.Module):
+            def __init__(self_m, config: Any) -> None:
+                super().__init__()
+                self_m.model = AutoModel.from_config(config)
+                self_m.classifier = nn.Linear(config.hidden_size, 1)
+
+            def forward(self_m, input_ids: Any, attention_mask: Any) -> Any:
+                outputs = self_m.model(input_ids=input_ids, attention_mask=attention_mask)
+                lhs = outputs.last_hidden_state
+                mask = attention_mask.unsqueeze(-1).expand(lhs.size()).float()
+                pooled = torch.sum(lhs * mask, 1) / torch.clamp(mask.sum(1), min=1e-9)
+                return self_m.classifier(pooled)
+
+        self._models: List[Dict[str, Any]] = []
         with contextlib.redirect_stdout(sys.stderr):
+            from transformers.utils import cached_file
             from transformers.utils import logging as hf_logging
             hf_logging.set_verbosity_error()
-            self.tokenizer = AutoTokenizer.from_pretrained(self.model_id)
-            self.model = AutoModelForSequenceClassification.from_pretrained(self.model_id)
-            self.model.to(self.device).eval()
 
-        # Infer AI class index from id2label (fallback to index 1 for binary Human/AI models)
-        id2label = getattr(self.model.config, "id2label", None) or {}
-        ai_idx = 1
-        for k, v in id2label.items():
-            label_low = str(v).lower()
-            if any(tok in label_low for tok in ("ai", "fake", "gpt", "chatgpt", "machine", "generated", "llm")):
-                ai_idx = int(k)
-                break
-        self.ai_label_idx = ai_idx
+            for mid in self.model_ids:
+                cfg = AutoConfig.from_pretrained(mid)
+                tok = AutoTokenizer.from_pretrained(mid)
+                archs = getattr(cfg, "architectures", None) or []
+                if "DesklibAIDetectionModel" in archs:
+                    from safetensors.torch import load_file as safetensors_load_file
+                    model = _DesklibAIDetectionModel(cfg)
+                    local_sf = Path(mid) / "model.safetensors"
+                    sf_path = str(local_sf) if local_sf.exists() else cached_file(mid, "model.safetensors")
+                    state_dict = safetensors_load_file(sf_path)
+                    model.load_state_dict(state_dict, strict=True)
+                    ai_idx = 0
+                else:
+                    model = AutoModelForSequenceClassification.from_pretrained(mid)
+                    id2label = getattr(model.config, "id2label", None) or {}
+                    ai_idx = 1
+                    for k, v in id2label.items():
+                        label_low = str(v).lower()
+                        if any(tok_w in label_low for tok_w in ("ai", "fake", "gpt", "chatgpt", "machine", "generated", "llm")):
+                            ai_idx = int(k)
+                            break
+                model.to(self.device).eval()
+                self._models.append(
+                    {
+                        "model_id": mid,
+                        "tokenizer": tok,
+                        "model": model,
+                        "ai_label_idx": ai_idx,
+                    }
+                )
+
+        # Backwards-compatible aliases pointing to first model
+        self.tokenizer = self._models[0]["tokenizer"]
+        self.model = self._models[0]["model"]
+        self.ai_label_idx = self._models[0]["ai_label_idx"]
         self.load_seconds = round(time.perf_counter() - t0, 3)
 
-    def score_text_ai_prob(self, text: str) -> float:
-        """Return P(AI) in [0, 1], chunking cleanly if text exceeds max_length tokens."""
-        stripped = text.strip()
-        if not stripped:
-            return 0.0
+    def _score_single_model(self, entry: Dict[str, Any], stripped: str) -> float:
         torch = self.torch
-        # Tokenize without truncation first to see whether chunking is needed
-        enc_ids = self.tokenizer.encode(stripped, add_special_tokens=False)
+        tok = entry["tokenizer"]
+        model = entry["model"]
+        ai_idx = entry["ai_label_idx"]
+        enc_ids = tok.encode(stripped, add_special_tokens=False)
         body_limit = max(64, self.max_length - 2)
         if len(enc_ids) <= body_limit:
             chunks = [enc_ids]
@@ -1655,28 +2351,46 @@ class RoBERTaClassifierEngine:
                 pos += step
 
         probs: List[float] = []
-        bos = self.tokenizer.cls_token_id if self.tokenizer.cls_token_id is not None else self.tokenizer.bos_token_id
-        eos = self.tokenizer.sep_token_id if self.tokenizer.sep_token_id is not None else self.tokenizer.eos_token_id
+        bos = tok.cls_token_id if tok.cls_token_id is not None else tok.bos_token_id
+        eos = tok.sep_token_id if tok.sep_token_id is not None else tok.eos_token_id
         with torch.no_grad():
             for chunk in chunks:
                 seq = ([bos] if bos is not None else []) + chunk + ([eos] if eos is not None else [])
                 inp = torch.tensor([seq], dtype=torch.long, device=self.device)
                 attn = torch.ones_like(inp)
-                logits = self.model(input_ids=inp, attention_mask=attn).logits
+                out = model(input_ids=inp, attention_mask=attn)
+                logits = out.logits if hasattr(out, "logits") else out
                 if logits.shape[-1] == 1:
                     p_ai = float(torch.sigmoid(logits[0, 0]).cpu().item())
                 else:
-                    p_ai = float(torch.softmax(logits, dim=-1)[0, self.ai_label_idx].cpu().item())
+                    p_ai = float(torch.softmax(logits, dim=-1)[0, ai_idx].cpu().item())
                 probs.append(p_ai)
         return round(float(np.mean(probs)), 4)
+
+    def score_text_breakdown(self, text: str) -> Tuple[float, Dict[str, float]]:
+        """Return (mean P(AI), {model_id: P(AI)}) across all loaded classifier models."""
+        stripped = text.strip()
+        if not stripped:
+            return 0.0, {m["model_id"]: 0.0 for m in self._models}
+        per_model: Dict[str, float] = {}
+        for m in self._models:
+            per_model[m["model_id"]] = self._score_single_model(m, stripped)
+        avg_prob = round(float(np.mean(list(per_model.values()))), 4)
+        return avg_prob, per_model
+
+    def score_text_ai_prob(self, text: str) -> float:
+        """Return P(AI) in [0, 1], averaged across comma-separated models when applicable."""
+        avg_prob, _ = self.score_text_breakdown(text)
+        return avg_prob
 
     def evaluate_document(
         self,
         text: str,
         mlx_overall_verdict: str,
         min_words: int = 15,
+        sample_text: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Run document + per-paragraph RoBERTa classification and compare against MLX verdict."""
+        """Run document + per-paragraph classification, sample FPR sanity guard, and compare against MLX verdict."""
         t0 = time.perf_counter()
         paras = split_paragraphs(text)
         para_out: List[Dict[str, Any]] = []
@@ -1689,11 +2403,12 @@ class RoBERTaClassifierEngine:
                     {
                         "paragraph_id": p.index,
                         "ai_prob": None,
+                        "per_model": None,
                         "verdict": "SKIP",
                     }
                 )
                 continue
-            p_ai = self.score_text_ai_prob(p.text)
+            p_ai, p_per_model = self.score_text_breakdown(p.text)
             v = "REJECT_AI" if p_ai >= self.threshold else "PASS"
             if v == "REJECT_AI":
                 flagged_paras.append(p.index)
@@ -1701,13 +2416,23 @@ class RoBERTaClassifierEngine:
                 {
                     "paragraph_id": p.index,
                     "ai_prob": p_ai,
+                    "per_model": p_per_model,
                     "verdict": v,
                 }
             )
 
-        doc_prob = self.score_text_ai_prob(text)
+        doc_prob, per_model_doc = self.score_text_breakdown(text)
         doc_verdict = "REJECT_AI" if (doc_prob >= self.threshold or bool(flagged_paras)) else "PASS"
         agreement = _cross_check_agreement(mlx_overall_verdict, doc_verdict)
+
+        sample_ai_prob: Optional[float] = None
+        per_model_sample: Optional[Dict[str, float]] = None
+        sample_fpr_warning = False
+        if sample_text is not None and sample_text.strip():
+            sample_ai_prob, per_model_sample = self.score_text_breakdown(sample_text)
+            sample_fpr_warning = bool(sample_ai_prob >= self.threshold)
+        cross_check_trusted = not sample_fpr_warning
+        effective_agreement = _effective_cross_check_agreement(agreement, sample_fpr_warning)
 
         return {
             "classifier_model": self.model_id,
@@ -1716,11 +2441,134 @@ class RoBERTaClassifierEngine:
             "load_seconds": self.load_seconds,
             "scoring_seconds": round(time.perf_counter() - t0, 3),
             "document_ai_prob": doc_prob,
+            "per_model_document": per_model_doc,
             "classifier_verdict": doc_verdict,
             "flagged_paragraphs": flagged_paras,
             "paragraphs": para_out,
             "agreement": agreement,
+            "effective_agreement": effective_agreement,
+            "sample_ai_prob": sample_ai_prob,
+            "sample_fpr_warning": sample_fpr_warning,
+            "per_model_sample": per_model_sample,
+            "cross_check_trusted": cross_check_trusted,
         }
+
+
+RoBERTaClassifierEngine = SequenceClassifierEngine
+
+
+def load_pangram_api_key(env_path: Optional[Path] = None) -> str:
+    """Load PANGRAM_API_KEY from environment or ~/.config/gan-humanizer/.env."""
+    env_key = os.environ.get("PANGRAM_API_KEY", "").strip()
+    if env_key:
+        return env_key
+
+    dotenv_file = env_path if env_path is not None else DEFAULT_PANGRAM_ENV_PATH
+    if dotenv_file.is_file():
+        for raw_line in dotenv_file.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[len("export ") :].strip()
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip() == "PANGRAM_API_KEY":
+                val = v.strip()
+                if len(val) >= 2 and ((val[0] == val[-1] == '"') or (val[0] == val[-1] == "'")):
+                    val = val[1:-1].strip()
+                if val:
+                    return val
+
+    raise RuntimeError(
+        "--pangram requires PANGRAM_API_KEY in environment or ~/.config/gan-humanizer/.env"
+    )
+
+
+def run_pangram_check(
+    text: str,
+    model: str = "default",
+    *,
+    api_key: Optional[str] = None,
+    env_path: Optional[Path] = None,
+    poll_interval: float = 1.0,
+    timeout_seconds: float = 120.0,
+) -> Dict[str, Any]:
+    """Submit text to Pangram v3 external API (opt-in only) and poll until completion."""
+    resolved_key = api_key.strip() if api_key else load_pangram_api_key(env_path=env_path)
+    if not resolved_key:
+        raise RuntimeError(
+            "--pangram requires PANGRAM_API_KEY in environment or ~/.config/gan-humanizer/.env"
+        )
+
+    payload = json.dumps(
+        {
+            "text": text,
+            "model": model,
+            "public_dashboard_link": False,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        PANGRAM_TASK_ENDPOINT,
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "x-api-key": resolved_key,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            submit_data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"Pangram submit failed with HTTP {exc.code}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Pangram submit failed: {exc.reason}") from exc
+
+    stage = submit_data.get("stage")
+    poll_data = submit_data
+    task_id = submit_data.get("task_id") or submit_data.get("id")
+
+    if stage != "STAGE_SUCCESS":
+        if not task_id:
+            raise RuntimeError(f"Pangram task submission did not return task_id (stage={stage})")
+        deadline = time.monotonic() + float(timeout_seconds)
+        task_url = f"{PANGRAM_TASK_ENDPOINT}/{task_id}"
+        while True:
+            if stage == "STAGE_FAILED":
+                err_msg = poll_data.get("error") or poll_data.get("message") or "STAGE_FAILED"
+                raise RuntimeError(f"Pangram task {task_id} failed: {err_msg}")
+            if stage == "STAGE_SUCCESS":
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Pangram task {task_id} timed out after {timeout_seconds:.1f}s")
+            if poll_interval > 0:
+                time.sleep(poll_interval)
+            poll_req = urllib.request.Request(
+                task_url,
+                headers={"x-api-key": resolved_key},
+                method="GET",
+            )
+            try:
+                with urllib.request.urlopen(poll_req, timeout=30) as resp:
+                    poll_data = json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                raise RuntimeError(f"Pangram poll failed with HTTP {exc.code}") from exc
+            except urllib.error.URLError as exc:
+                raise RuntimeError(f"Pangram poll failed: {exc.reason}") from exc
+            stage = poll_data.get("stage")
+
+    res = poll_data.get("result") if isinstance(poll_data.get("result"), dict) else poll_data
+    return {
+        "headline": res.get("headline", poll_data.get("headline")),
+        "prediction": res.get("prediction", poll_data.get("prediction")),
+        "fraction_ai": res.get("fraction_ai", poll_data.get("fraction_ai")),
+        "fraction_ai_assisted": res.get("fraction_ai_assisted", poll_data.get("fraction_ai_assisted")),
+        "fraction_human": res.get("fraction_human", poll_data.get("fraction_human")),
+        "windows": res.get("windows", poll_data.get("windows", [])),
+        "version": res.get("version", poll_data.get("version", model)),
+    }
 
 
 def _classifier_verdict(ai_prob: float, threshold: float = DEFAULT_CLASSIFIER_THRESHOLD) -> str:
@@ -1739,6 +2587,12 @@ def _cross_check_agreement(mlx_verdict: str, classifier_verdict: str) -> str:
     return "both_reject"
 
 
+def _effective_cross_check_agreement(raw_agreement: str, sample_fpr_warning: bool) -> str:
+    if sample_fpr_warning and raw_agreement == "mlx_only_pass":
+        return "both_pass_trusted"
+    return raw_agreement
+
+
 def _compute_candidate_cooled(
     *,
     orig_verdict: str,
@@ -1750,6 +2604,7 @@ def _compute_candidate_cooled(
     orig_cls_verdict: Optional[str] = None,
     cand_cls_verdict: Optional[str] = None,
     d_cls_prob: Optional[float] = None,
+    sample_fpr_warning: bool = False,
 ) -> bool:
     """Return True if candidate measurably cooled relative to original without regressing."""
     verdict_improved = (
@@ -1772,6 +2627,9 @@ def _compute_candidate_cooled(
             )
         )
     )
+    if sample_fpr_warning:
+        # Domain-inverted classifier flagged the user's own human sample: disable classifier regression veto
+        return mlx_cooled
     if orig_cls_verdict is not None and cand_cls_verdict is not None and d_cls_prob is not None:
         cls_regressed = orig_verdict != "REJECT_GIBBERISH" and (
             (orig_cls_verdict == "PASS" and cand_cls_verdict != "PASS")
@@ -1812,9 +2670,37 @@ def read_input_text(path_str: str) -> str:
     return p.read_text(encoding="utf-8")
 
 
+def _compute_entry_style_penalty(
+    doc: Dict[str, Any],
+    sample_style: Optional[Dict[str, Any]],
+) -> float:
+    if not sample_style:
+        return 0.0
+    d_stylo = doc.get("stylometrics")
+    if not isinstance(d_stylo, dict):
+        return 0.0
+    s_stylo = sample_style.get("stylometrics", sample_style)
+    if not isinstance(s_stylo, dict):
+        return 0.0
+    scales = (
+        ("func_ratio", 0.16),
+        ("aux_ratio", 0.045),
+        ("mean_word_len", 0.90),
+        ("consec_long_ratio", 0.12),
+        ("pron_opener_rate", 0.16),
+    )
+    diffs: List[float] = []
+    for key, scale in scales:
+        if key in d_stylo and key in s_stylo and d_stylo[key] is not None and s_stylo[key] is not None:
+            diffs.append(abs(float(d_stylo[key]) - float(s_stylo[key])) / scale)
+    return round(float(np.mean(diffs)), 4) if diffs else 0.0
+
+
 def _rank_key(
     entry: Dict[str, Any],
     thresholds: Optional[Dict[str, float]] = None,
+    sample_fpr_warning: bool = False,
+    sample_style: Optional[Dict[str, Any]] = None,
 ) -> Tuple[float, ...]:
     """
     Sorting key for candidate selection (lower tuple = better candidate).
@@ -1823,43 +2709,39 @@ def _rank_key(
       1) Non-gibberish first (0) vs REJECT_GIBBERISH (1)
       2) PASS (0) vs REJECT_AI / SKIP (1)
       3) Cooled (0) vs non-cooling (1) so a cooling candidate is never shadowed
-      4) Sweet-spot over-cooking penalty (ONLY among PASS candidates):
-         Prefer natural human PPL (<= `sweet_spot_ppl_max`, default 28.0) over over-cooked prose.
-      5) Lower ai_risk_score (continuous risk combining Binoculars + GLTR + PPL + burstiness)
+      4) Sweet-spot over-cooking penalty (ONLY among PASS candidates)
+      5) Tell penalty + style distance + unified ai_risk_score (incl. ai_revised_risk)
       6) Higher binoculars_score (so negated)
 
-    Cross-check mode (when `classifier_ai_prob` is present on `entry`):
-      1) Non-gibberish first (0) vs REJECT_GIBBERISH (1)
-      2) `both_pass` (0) < MLX `PASS` only (1) < non-PASS (2)
-      3) Cooled (0) vs non-cooling (1)
-      4) Lower combined score `ai_risk + 50 * classifier_ai_prob + 15 * overcook_penalty`
-         (prioritizes lower classifier_ai_prob while penalizing over-cooked `both_pass` prose)
-      5) Sweet-spot over-cooking penalty among `both_pass` candidates
-      6) Lower MLX ai_risk_score
-      7) Higher binoculars_score (so negated)
+    Cross-check mode (when `classifier_ai_prob` is present on `entry` and `not sample_fpr_warning`):
+      Prioritizes `both_pass` (0) < MLX `PASS` only (1) < non-PASS (2).
+      When `sample_fpr_warning == True`, disables classifier tier-demotion and classifier weight
+      so a domain-inverted classifier cannot veto or demote human-aligned rewrites.
     """
     v = entry["overall_verdict"]
     is_gib = 1 if v == "REJECT_GIBBERISH" else 0
     not_cooled = 0 if entry.get("cooled") else 1
-    risk = float(entry["document"]["ai_risk_score"])
-    ppl = entry["document"].get("ppl")
+    doc = entry["document"]
+    risk = float(doc.get("ai_risk_score") or 0.0)
+    ai_rev_risk = float(doc.get("ai_revised_risk") or 0.0)
+    ppl = doc.get("ppl")
     sweet_max = float(
         (thresholds or DEFAULT_THRESHOLDS).get("sweet_spot_ppl_max", DEFAULT_THRESHOLDS["sweet_spot_ppl_max"])
     )
-    bino = entry["document"]["binoculars_score"]
+    bino = doc.get("binoculars_score")
     neg_bino = -float(bino) if bino is not None else -float(ppl or 0.0)
 
-    # Anti-Goodharting tell penalty: among passing candidates, prefer clean plain prose
-    # with zero Turnitin/syntax/lexical tells over over-compressed aphoristic prose.
+    # Anti-Goodharting tell penalty & sample stylometric convergence
     all_tells: List[str] = []
     for p_item in entry.get("paragraphs") or []:
         if p_item.get("is_prose", True):
             all_tells.extend(p_item.get("lexical_tells") or [])
     turnitin_tell_count = sum(1 for t in all_tells if t.startswith("turnitin_"))
     tell_penalty = round(0.5 * len(all_tells) + 1.5 * turnitin_tell_count, 3)
+    style_penalty = _compute_entry_style_penalty(doc, sample_style)
 
     cls_prob = entry.get("classifier_ai_prob")
-    if cls_prob is not None:
+    if cls_prob is not None and not sample_fpr_warning:
         agreement = entry.get("agreement")
         if agreement is None:
             cls_verdict = entry.get("classifier_verdict")
@@ -1878,11 +2760,12 @@ def _rank_key(
         else:
             overcook_penalty = 0.0
         effective_tell_penalty = tell_penalty if pass_tier == 0 else 0.0
+        effective_style_penalty = style_penalty if pass_tier == 0 else 0.0
         combined_score = round(
-            risk + 50.0 * float(cls_prob) + 15.0 * overcook_penalty + 2.0 * effective_tell_penalty,
+            risk + 50.0 * float(cls_prob) + 15.0 * overcook_penalty + 2.0 * effective_tell_penalty + 8.0 * effective_style_penalty + 0.15 * ai_rev_risk,
             3,
         )
-        return (is_gib, pass_tier, not_cooled, combined_score, overcook_penalty, effective_tell_penalty, risk, neg_bino)
+        return (is_gib, pass_tier, not_cooled, combined_score, overcook_penalty, effective_tell_penalty, effective_style_penalty, risk, neg_bino)
 
     not_pass = 0 if v == "PASS" else 1
     if not_pass == 0 and ppl is not None and ppl > sweet_max:
@@ -1890,7 +2773,8 @@ def _rank_key(
     else:
         overcook_penalty = 0.0
     effective_tell_penalty = tell_penalty if not_pass == 0 else 0.0
-    return (is_gib, not_pass, not_cooled, overcook_penalty, effective_tell_penalty, risk, neg_bino)
+    effective_style_penalty = style_penalty if not_pass == 0 else 0.0
+    return (is_gib, not_pass, not_cooled, overcook_penalty, effective_tell_penalty, effective_style_penalty, round(risk + 0.15 * ai_rev_risk, 3), neg_bino)
 
 
 def format_score_human(report: Dict[str, Any], label: str) -> str:
@@ -1916,22 +2800,39 @@ def format_score_human(report: Dict[str, Any], label: str) -> str:
         )
     if report.get("stylometric_distance"):
         lines.append(f"Stylometric distance ({report['stylometric_distance']['summary']})")
+    if report.get("pangram"):
+        pg = report["pangram"]
+        lines.append(
+            f"Pangram [{pg.get('version', 'default')}]: {pg.get('prediction')} "
+            f"(ai={pg.get('fraction_ai')}, assisted={pg.get('fraction_ai_assisted')}, "
+            f"human={pg.get('fraction_human')}, headline={pg.get('headline')})"
+        )
     if report.get("cross_check"):
         cc = report["cross_check"]
+        sanity_str = ""
+        if cc.get("sample_ai_prob") is not None:
+            sanity_str = (
+                f", sample_ai={cc['sample_ai_prob']:.4f}, "
+                f"sample_fpr_warning={cc['sample_fpr_warning']}, "
+                f"effective_agreement={cc.get('effective_agreement', cc['agreement'])}"
+            )
         lines.append(
             f"Cross-Check [{cc['classifier_model']} on {cc['device']}]: {cc['classifier_verdict']} "
             f"(doc_ai_prob={cc['document_ai_prob']:.4f}, thresh={cc['threshold']}, "
-            f"flagged_paras={cc['flagged_paragraphs']}, agreement={cc['agreement']}, "
+            f"flagged_paras={cc['flagged_paragraphs']}, agreement={cc['agreement']}{sanity_str}, "
             f"load={cc['load_seconds']}s score={cc['scoring_seconds']}s)"
         )
     lines.append(
         f"OVERALL VERDICT: {report['overall_verdict']} "
-        f"(hot_paragraphs={report['hot_paragraphs']}, worst_bino={report['worst_binoculars_score']}, "
-        f"doc_risk={doc['ai_risk_score']}/100)"
+        f"(hot_paragraphs={report['hot_paragraphs']}, flagged_windows={report.get('flagged_windows', [])}, "
+        f"worst_bino={report['worst_binoculars_score']}, "
+        f"doc_risk={doc['ai_risk_score']}/100 [pred={doc.get('predictability_risk', doc['ai_risk_score'])}, "
+        f"ai_rev={doc.get('ai_revised_risk', 0.0)}])"
     )
     lines.append(
         f"Document: words={doc['word_count']} tokens={doc['token_count']} "
-        f"bino={doc['binoculars_score']} ppl={doc['ppl']} base_ppl={doc['base_ppl']} | "
+        f"bino={doc['binoculars_score']} z_fd={doc.get('fast_detect_z')} "
+        f"ppl={doc['ppl']} base_ppl={doc['base_ppl']} | "
         f"GLTR top10={doc['top10_pct']}% 11-100={doc['rank11_100_pct']}% "
         f"101-1k={doc['rank101_1000_pct']}% >1k={doc['rank1000plus_pct']}% | "
         f"sent_nll_std={doc['sentence_nll_std']} sent_ppl_std={doc['sentence_ppl_std']}"
@@ -2001,6 +2902,12 @@ def format_compare_human(result: Dict[str, Any]) -> str:
         lines.append(
             f"Cross-Check [{ccm['classifier_model']} on {ccm['device']}]: "
             f"thresh={ccm['threshold']} load={ccm['load_seconds']}s score={ccm['scoring_seconds']}s"
+        )
+    if result.get("cross_check_sample_sanity"):
+        ccs = result["cross_check_sample_sanity"]
+        lines.append(
+            f"Cross-Check Sample Sanity: sample_ai_prob={ccs['sample_ai_prob']:.4f} "
+            f"(sample_fpr_warning={ccs['sample_fpr_warning']}, trusted={ccs['cross_check_trusted']})"
         )
     ctx = result.get("context") or {}
     if ctx.get("mode") == "doc_paragraph":
@@ -2076,6 +2983,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
             help="Optional path to user's own human writing sample for threshold calibration.",
         )
         sp.add_argument(
+            "--calibration-file",
+            type=str,
+            default=None,
+            help="Optional JSON calibration file with `thresholds` and/or `priors` overrides.",
+        )
+        sp.add_argument(
             "--preset",
             type=str,
             choices=("fast", "strong"),
@@ -2108,6 +3021,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "--single-model",
             action="store_true",
             help="Use only the performer model (skip observer/Binoculars for lower RAM).",
+        )
+        sp.add_argument(
+            "--pangram",
+            action="store_true",
+            help="Optional opt-in check via Pangram API (requires PANGRAM_API_KEY in env or ~/.config/gan-humanizer/.env).",
+        )
+        sp.add_argument(
+            "--pangram-model",
+            type=str,
+            default="default",
+            help="Pangram model identifier when --pangram is active (default: default).",
         )
         sp.add_argument(
             "--json",
@@ -2256,10 +3180,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     sample_baseline: Optional[Dict[str, Any]] = None
+    sample_text: Optional[str] = None
+    sample_style: Optional[Dict[str, Any]] = None
     thresholds = dict(DEFAULT_THRESHOLDS)
+    priors = dict(DEFAULT_AI_REVISED_PRIORS)
+
+    if args.calibration_file:
+        cal_thresh, cal_priors = load_calibration_file(args.calibration_file)
+        thresholds.update(cal_thresh)
+        priors.update(cal_priors)
+
     if args.sample:
         sample_text = read_input_text(args.sample)
-        thresholds, sample_baseline = engine.calibrate_from_sample(sample_text)
+        thresholds, sample_baseline = engine.calibrate_from_sample(
+            sample_text,
+            base_thresholds=thresholds,
+            base_priors=priors,
+        )
+        priors = dict(sample_baseline["calibrated_priors"])
+        sample_style = sample_baseline["stylometrics"]
 
     if args.command == "score":
         target_path = args.file or args.positional_file
@@ -2271,6 +3210,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             thresholds=thresholds,
             window_sentences=args.window_sentences,
             window_stride=args.window_stride,
+            priors=priors,
+            sample_style=sample_style,
         )
         report["file"] = target_path
         report["sample_baseline"] = sample_baseline
@@ -2285,7 +3226,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             report["stylometric_distance"] = None
 
         if args.cross_check:
-            cls_engine = RoBERTaClassifierEngine(
+            cls_engine = SequenceClassifierEngine(
                 model_id=args.classifier_model,
                 threshold=args.classifier_threshold,
             )
@@ -2293,9 +3234,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 text=text,
                 mlx_overall_verdict=report["overall_verdict"],
                 min_words=int(thresholds["min_words_for_verdict"]),
+                sample_text=sample_text,
             )
         else:
             report["cross_check"] = None
+
+        if args.pangram:
+            report["pangram"] = run_pangram_check(text, model=args.pangram_model)
+        else:
+            report["pangram"] = None
 
         if args.json:
             print(json.dumps(report, indent=2, ensure_ascii=False))
@@ -2370,16 +3317,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             context_info["prefix_tokens"] = 0
             context_info["trimmed"] = False
 
-        cls_engine: Optional[RoBERTaClassifierEngine] = None
+        cls_engine: Optional[SequenceClassifierEngine] = None
         cls_scoring_seconds = 0.0
         orig_cls_prob: Optional[float] = None
+        orig_cls_per_model: Optional[Dict[str, float]] = None
         orig_cls_verdict: Optional[str] = None
         orig_agreement: Optional[str] = None
+        sample_fpr_warning = False
+        cross_check_sample_sanity: Optional[Dict[str, Any]] = None
         if args.cross_check:
-            cls_engine = RoBERTaClassifierEngine(
+            cls_engine = SequenceClassifierEngine(
                 model_id=args.classifier_model,
                 threshold=args.classifier_threshold,
             )
+            if sample_text is not None and sample_text.strip():
+                cls_s0 = time.perf_counter()
+                s_ai_prob, s_per_model = cls_engine.score_text_breakdown(sample_text)
+                cls_scoring_seconds += time.perf_counter() - cls_s0
+                sample_fpr_warning = bool(s_ai_prob >= cls_engine.threshold)
+                cross_check_sample_sanity = {
+                    "sample_ai_prob": s_ai_prob,
+                    "sample_fpr_warning": sample_fpr_warning,
+                    "per_model_sample": s_per_model,
+                    "cross_check_trusted": not sample_fpr_warning,
+                }
 
         orig_rep = engine.analyze_text(
             orig_text,
@@ -2387,12 +3348,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             window_sentences=5,
             window_stride=2,
             prefix_text=prefix_text,
+            priors=priors,
+            sample_style=sample_style,
         )
         orig_doc = orig_rep["document"]
 
         if cls_engine is not None:
             cls_t0 = time.perf_counter()
-            orig_cls_prob = cls_engine.score_text_ai_prob(orig_text)
+            orig_cls_prob, orig_cls_per_model = cls_engine.score_text_breakdown(orig_text)
             cls_scoring_seconds += time.perf_counter() - cls_t0
             orig_cls_verdict = _classifier_verdict(orig_cls_prob, cls_engine.threshold)
             orig_agreement = _cross_check_agreement(orig_rep["overall_verdict"], orig_cls_verdict)
@@ -2410,6 +3373,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 window_sentences=5,
                 window_stride=2,
                 prefix_text=prefix_text,
+                priors=priors,
+                sample_style=sample_style,
             )
             c_doc = c_rep["document"]
 
@@ -2441,15 +3406,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             d_cls_prob: Optional[float] = None
             if cls_engine is not None and orig_cls_prob is not None and orig_cls_verdict is not None:
                 cls_t0 = time.perf_counter()
-                c_cls_prob = cls_engine.score_text_ai_prob(c_text)
+                c_cls_prob, c_cls_per_model = cls_engine.score_text_breakdown(c_text)
                 cls_scoring_seconds += time.perf_counter() - cls_t0
                 c_cls_verdict = _classifier_verdict(c_cls_prob, cls_engine.threshold)
                 c_agreement = _cross_check_agreement(c_rep["overall_verdict"], c_cls_verdict)
+                c_eff_agreement = _effective_cross_check_agreement(c_agreement, sample_fpr_warning)
                 d_cls_prob = round(c_cls_prob - orig_cls_prob, 4)
                 c_cls_fields = {
                     "classifier_ai_prob": c_cls_prob,
+                    "per_model_ai_prob": c_cls_per_model,
                     "classifier_verdict": c_cls_verdict,
                     "agreement": c_agreement,
+                    "effective_agreement": c_eff_agreement,
                     "delta_classifier_ai_prob": d_cls_prob,
                 }
 
@@ -2463,6 +3431,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 orig_cls_verdict=orig_cls_verdict,
                 cand_cls_verdict=c_cls_verdict,
                 d_cls_prob=d_cls_prob,
+                sample_fpr_warning=sample_fpr_warning,
             )
 
             cand_entry: Dict[str, Any] = {
@@ -2485,7 +3454,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             }
             candidates_out.append(cand_entry)
 
-        ranking = sorted(candidates_out, key=lambda e: _rank_key(e, thresholds=thresholds))
+        ranking = sorted(
+            candidates_out,
+            key=lambda e: _rank_key(
+                e,
+                thresholds=thresholds,
+                sample_fpr_warning=sample_fpr_warning,
+                sample_style=sample_style,
+            ),
+        )
         best = ranking[0] if ranking else None
         recommended, recommended_verdict, top_cooled = _select_recommended_candidate(ranking)
         has_cooled_winner = top_cooled
@@ -2516,8 +3493,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cross_check_meta: Optional[Dict[str, Any]] = None
         if cls_engine is not None and orig_cls_prob is not None and orig_cls_verdict is not None:
             orig_entry["classifier_ai_prob"] = orig_cls_prob
+            orig_entry["per_model_ai_prob"] = orig_cls_per_model
             orig_entry["classifier_verdict"] = orig_cls_verdict
             orig_entry["agreement"] = orig_agreement
+            orig_entry["effective_agreement"] = _effective_cross_check_agreement(
+                orig_agreement or "both_reject", sample_fpr_warning
+            )
             orig_entry["delta_classifier_ai_prob"] = 0.0
             cross_check_meta = {
                 "classifier_model": cls_engine.model_id,
@@ -2542,6 +3523,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "sample_baseline": sample_baseline,
             "stylometric_distance": stylometric_distance,
             "cross_check_meta": cross_check_meta,
+            "cross_check_sample_sanity": cross_check_sample_sanity,
+            "pangram": (
+                {
+                    "original": run_pangram_check(orig_text, model=args.pangram_model),
+                    "recommended": (
+                        run_pangram_check(candidate_texts[recommended], model=args.pangram_model)
+                        if recommended and recommended in candidate_texts
+                        else None
+                    ),
+                }
+                if args.pangram
+                else None
+            ),
             "context": context_info,
             "original": orig_entry,
             "ranking": ranking,

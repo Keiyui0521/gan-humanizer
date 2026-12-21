@@ -2,7 +2,7 @@
 
 An **AI-detection-first GAN + RSI humanization workflow and offline Apple Silicon MLX next-token predictability detector**, packaged as an Agent Skill (`~/.agents/skills/gan-humanizer`) and standalone Python CLI.
 
-Instead of doing a single lazy rewrite and hoping it sounds less robotic, `gan-humanizer` pairs a **real local next-token predictability discriminator** (dual-model Binoculars + Perplexity + GLTR token-rank bands + sentence-level surprisal burstiness + anti-gibberish ceiling) and **joint RoBERTa cross-detector voting** (`compare --cross-check`) with **Best-of-3 hot-paragraph rewriting**, **cross-paragraph restructuring** (Step 4.6), and an **isolated Two-Tier Fidelity judge** that locks every substantive claim, warrant, attribution, and citation while allowing AI structural filler to be cut.
+Instead of doing a single lazy rewrite and hoping it sounds less robotic, `gan-humanizer` v0.5.0 pairs a **two-axis local discriminator** (Axis 1: dual-model Binoculars + analytical Fast-DetectGPT conditional curvature `fast_detect_z` + Perplexity + GLTR token-rank bands + burstiness + anti-gibberish ceiling; Axis 2: domain-general AI-revised stylometric risk `ai_revised_risk`) and **multi-model cross-detector voting with Sample FPR Sanity Guard** (`compare --cross-check` supporting RoBERTa, DeBERTa, and Desklib) with **Best-of-3 de-compressed rewriting**, **cross-paragraph restructuring** (Step 4.6), and an **isolated Two-Tier Fidelity judge** that locks every substantive claim, warrant, attribution, and citation while allowing AI structural filler to be cut.
 
 ---
 
@@ -114,6 +114,9 @@ DETECTOR_SCRIPT="$HOME/.agents/skills/gan-humanizer/scripts/ai_detector.py"
 
 # Optional stronger 3B model pair
 "$DETECTOR_PY" "$DETECTOR_SCRIPT" score --file essay.md --preset strong --json
+
+# Strictly opt-in Pangram external API check (default off; requires PANGRAM_API_KEY in env or ~/.config/gan-humanizer/.env)
+"$DETECTOR_PY" "$DETECTOR_SCRIPT" score --file essay.md --pangram --json
 ```
 
 ### 3. Running Automated Tests
@@ -125,6 +128,18 @@ DETECTOR_SCRIPT="$HOME/.agents/skills/gan-humanizer/scripts/ai_detector.py"
 # Full suite including live 5,000-word MLX timing & RoBERTa --cross-check tests
 "$HOME/.agents/skills/gan-humanizer/.venv/bin/python" -m pytest tests/test_ai_detector.py -v
 ```
+
+---
+
+## What's New in v0.5 (Two-Axis Detection, Fast-DetectGPT Curvature & Sample FPR Sanity Guard)
+
+Empirical error analysis on citation-heavy analytic philosophy revealed why `v0.4` still missed proprietary *AI-generated and AI-revised* flags even when local Qwen Binoculars, `fakespot-ai/roberta`, and `desklib/deberta-v3-large` scored near `0.0`: aggressive compression Goodharted local PPL upward while depleting function words, auxiliaries, determiners, and natural pronoun openers, and open-source sequence classifiers inverted (`0.52–0.99` false positives) on real student prose. `v0.5.0` rebuilds the stack from first principles:
+
+1. **Analytical Fast-DetectGPT Conditional Curvature (`fast_detect_z` & `self_curvature_z`)**: Computed analytically inside `MLXDetectorEngine._score_tokens()` in the same vocab block loop with zero extra forward passes (gracefully `None` in `--single-model` mode or when `token_count < 4` / `var <= 1e-9`).
+2. **Domain-General Axis 2 (`ai_revised_risk` & `stylometrics`)**: Strips verbatim double-quoted spans and narrow citation parentheticals to measure author-prose `func_ratio`, `aux_ratio`, `det_ratio`, `hedge_ratio`, `mean_word_len`, `consec_long_ratio`, `hyphen_per_sent`, `pron_opener_rate`, `sub_opener_rate`, `sent_len_cv`, and 3 AI-revised discourse tells (`turnitin_binary_contrast`, `turnitin_rule_of_three`, `turnitin_gerund_subject`, plus `turnitin_func_deficit` and `turnitin_overcooked_jagged`). `classify_metrics()` enforces both axes (`ai_risk_score = max(predictability_risk, ai_revised_risk)`).
+3. **Upgraded `SequenceClassifierEngine` (`DesklibAIDetectionModel` + Multi-Model Ensemble + Sample FPR Guard)**: Natively loads `desklib/ai-text-detector-v1.01` (`nn.Module` mean-pooling + `safetensors`), averages comma-separated `--classifier-model A,B` ensembles, and runs a **Sample FPR Sanity Guard** when `--sample` is active (`sample_fpr_warning`, `effective_agreement: "both_pass_trusted"`, disabling classifier regression vetoes and Step 4.6 deadlocks when a classifier false-flags the user's own human sample).
+4. **Quote- & Citation-Aware `split_sentences()` + `--calibration-file`**: Tracks double-quote state strictly per paragraph so `...way!” (p. 442).` never produces 2-word fragments, and accepts optional `--calibration-file <path.json>` threshold/prior overrides.
+5. **De-Compression Rewriting Protocol (`SKILL.md`)**: Restores finite clauses, ordinary auxiliaries, determiners, hedges, natural pronoun/subordinate openers, and `sent_len_cv >= 0.35` rhythm inside the `13–24` PPL human sweet spot.
 
 ---
 
@@ -194,9 +209,9 @@ gan-humanizer/
 ├── install.sh
 ├── skills/
 │   └── gan-humanizer/
-│       ├── SKILL.md                  # v0.3 Agent Skill workflow (Gemini 4 + joint MLX/RoBERTa + Step 4.6)
+│       ├── SKILL.md                  # v0.5 Agent Skill workflow (Gemini 4 + Two-Axis + Sample FPR Guard)
 │       └── scripts/
-│           └── ai_detector.py        # Offline MLX Binoculars + RoBERTa joint voting + syntax_* tells CLI
+│           └── ai_detector.py        # Offline MLX Binoculars + Fast-DetectGPT + Axis 2 + Ensemble CLI
 ├── tests/
 │   └── test_ai_detector.py           # Automated pytest unit + live MLX/RoBERTa integration suite
 └── benchmarks/

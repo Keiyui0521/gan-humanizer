@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import sys
 import time
 import urllib.request
@@ -30,7 +31,7 @@ from typing import Any, Dict, List, Optional
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DETECTOR_PATH = REPO_ROOT / "skills" / "gan-humanizer" / "scripts" / "ai_detector.py"
 CACHE_DIR = Path("/tmp/gan_humanizer_large_corpus")
-LOCAL_BENCH_ROOT = Path.home() / "Downloads" / "01_学习" / "PHIL2230" / "dsh-rsi-anything" / "gan_humanizer_benchmark"
+LOCAL_BENCH_ROOT = Path(os.environ.get("GAN_HUMANIZER_BENCH_ROOT", str(Path.cwd() / "gan_humanizer_benchmark")))
 
 
 def _load_detector():

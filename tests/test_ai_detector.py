@@ -453,6 +453,196 @@ def test_cli_help_exits_zero():
     assert "--classifier-threshold" in proc_cmp.stdout
 
 
+def test_load_pangram_api_key_env_dotenv_and_missing(tmp_path: Path, monkeypatch):
+    dotenv_file = tmp_path / ".env"
+    dotenv_file.write_text("# comment\nexport PANGRAM_API_KEY='test-dotenv-val'\n", encoding="utf-8")
+
+    # Env takes precedence over dotenv
+    monkeypatch.setenv("PANGRAM_API_KEY", "test-env-val")
+    assert det.load_pangram_api_key(env_path=dotenv_file) == "test-env-val"
+
+    # Fallback to dotenv when env unset
+    monkeypatch.delenv("PANGRAM_API_KEY", raising=False)
+    assert det.load_pangram_api_key(env_path=dotenv_file) == "test-dotenv-val"
+
+    # Missing both env and dotenv raises clear RuntimeError
+    missing_env = tmp_path / "missing.env"
+    with pytest.raises(RuntimeError, match="PANGRAM_API_KEY"):
+        det.load_pangram_api_key(env_path=missing_env)
+
+
+def test_run_pangram_check_mocked_polling_and_errors(tmp_path: Path, monkeypatch):
+    import io
+
+    dotenv_file = tmp_path / ".env"
+    dotenv_file.write_text('PANGRAM_API_KEY="mock-unit-key"\n', encoding="utf-8")
+    monkeypatch.delenv("PANGRAM_API_KEY", raising=False)
+
+    calls = []
+
+    class _FakeResp:
+        def __init__(self, payload: dict):
+            self._body = json.dumps(payload).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    responses = [
+        {"task_id": "task-123", "stage": "STAGE_PENDING"},
+        {"task_id": "task-123", "stage": "STAGE_PENDING"},
+        {
+            "task_id": "task-123",
+            "stage": "STAGE_SUCCESS",
+            "result": {
+                "headline": "Fully Human Written",
+                "prediction": "Human",
+                "fraction_ai": 0.02,
+                "fraction_ai_assisted": 0.05,
+                "fraction_human": 0.93,
+                "windows": [{"text": "Sample window", "label": "human"}],
+                "version": "v3",
+            },
+        },
+    ]
+
+    def fake_urlopen(req, timeout=30):
+        calls.append(
+            {
+                "url": req.full_url,
+                "method": req.get_method(),
+                "headers": {k.lower(): v for k, v in req.header_items()},
+                "data": json.loads(req.data.decode("utf-8")) if req.data else None,
+            }
+        )
+        return _FakeResp(responses.pop(0))
+
+    monkeypatch.setattr(det.urllib.request, "urlopen", fake_urlopen)
+    out = det.run_pangram_check(
+        "Short synthetic prose sample.",
+        model="default",
+        env_path=dotenv_file,
+        poll_interval=0.0,
+    )
+    assert len(calls) == 3
+    assert calls[0]["method"] == "POST"
+    assert calls[0]["url"] == "https://text.external-api.pangram.com/task"
+    assert calls[0]["headers"]["x-api-key"] == "mock-unit-key"
+    assert calls[0]["data"] == {
+        "text": "Short synthetic prose sample.",
+        "model": "default",
+        "public_dashboard_link": False,
+    }
+    assert calls[1]["method"] == "GET"
+    assert calls[1]["url"] == "https://text.external-api.pangram.com/task/task-123"
+    assert out == {
+        "headline": "Fully Human Written",
+        "prediction": "Human",
+        "fraction_ai": 0.02,
+        "fraction_ai_assisted": 0.05,
+        "fraction_human": 0.93,
+        "windows": [{"text": "Sample window", "label": "human"}],
+        "version": "v3",
+    }
+    assert "mock-unit-key" not in json.dumps(out)
+
+    # STAGE_FAILED raises RuntimeError
+    fail_responses = [
+        {"task_id": "task-fail", "stage": "STAGE_PENDING"},
+        {"task_id": "task-fail", "stage": "STAGE_FAILED", "error": "bad input"},
+    ]
+    monkeypatch.setattr(det.urllib.request, "urlopen", lambda req, timeout=30: _FakeResp(fail_responses.pop(0)))
+    with pytest.raises(RuntimeError, match="bad input"):
+        det.run_pangram_check("Sample.", env_path=dotenv_file, poll_interval=0.0)
+
+
+def test_cli_score_pangram_flag_mocked_and_default_none(tmp_path: Path, monkeypatch, capsys):
+    doc_path = tmp_path / "doc.md"
+    doc_path.write_text("Synthetic test paragraph with enough words to score cleanly.", encoding="utf-8")
+
+    class _StubEngine:
+        def __init__(self, *args, **kwargs):
+            self.preset = "fast"
+            self.performer_model_id = "stub-perf"
+            self.observer_model_id = "stub-obs"
+            self.single_model = False
+            self.load_seconds = 0.01
+
+        def analyze_text(self, text, **kwargs):
+            return {
+                "models": {"preset": "fast", "performer": "stub-perf", "observer": "stub-obs", "mode": "binoculars_dual"},
+                "timing_seconds": {"model_load": 0.01, "scoring": 0.01},
+                "thresholds": dict(det.DEFAULT_THRESHOLDS),
+                "overall_verdict": "PASS",
+                "needs_rewrite": False,
+                "hot_paragraphs": [],
+                "flagged_ai_paragraphs": [],
+                "flagged_gibberish_paragraphs": [],
+                "flagged_windows": [],
+                "worst_binoculars_score": 1.01,
+                "document": {
+                    "verdict": "PASS",
+                    "reasons": [],
+                    "ai_risk_score": 12.0,
+                    "predictability_risk": 12.0,
+                    "ai_revised_risk": 8.0,
+                    "sweet_spot_warning": False,
+                    "word_count": 10,
+                    "token_count": 12,
+                    "binoculars_score": 1.01,
+                    "fast_detect_z": -0.5,
+                    "self_curvature_z": -0.4,
+                    "ppl": 18.0,
+                    "base_ppl": 17.5,
+                    "log_ppl": 2.89,
+                    "cross_entropy": 2.86,
+                    "top10_pct": 70.0,
+                    "rank11_100_pct": 20.0,
+                    "rank101_1000_pct": 9.0,
+                    "rank1000plus_pct": 1.0,
+                    "sentence_count": 1,
+                    "sentence_nll_std": 0.0,
+                    "sentence_ppl_std": 0.0,
+                    "hot_sentences": [],
+                    "longest_top10_runs": [],
+                    "stylometrics": det._zero_stylometrics(),
+                },
+                "paragraphs": [],
+                "sliding_windows": [],
+            }
+
+    monkeypatch.setattr(det, "MLXDetectorEngine", _StubEngine)
+    monkeypatch.setattr(
+        det,
+        "run_pangram_check",
+        lambda text, model="default": {
+            "headline": "Human",
+            "prediction": "Human",
+            "fraction_ai": 0.0,
+            "fraction_ai_assisted": 0.0,
+            "fraction_human": 1.0,
+            "windows": [],
+            "version": model,
+        },
+    )
+
+    # Default (no --pangram) => report["pangram"] is None
+    assert det.main(["score", "--file", str(doc_path), "--json"]) == 0
+    out_off = json.loads(capsys.readouterr().out)
+    assert out_off["pangram"] is None
+
+    # With --pangram --pangram-model v3 => report["pangram"] populated
+    assert det.main(["score", "--file", str(doc_path), "--pangram", "--pangram-model", "v3", "--json"]) == 0
+    out_on = json.loads(capsys.readouterr().out)
+    assert out_on["pangram"]["prediction"] == "Human"
+    assert out_on["pangram"]["version"] == "v3"
+
+
 # ---------------------------------------------------------------------------
 # Live MLX & RoBERTa integration tests (run with `-m mlx`)
 # ---------------------------------------------------------------------------
@@ -729,3 +919,461 @@ def test_rank_key_blocks_mlx_goodharting_with_turnitin_tells():
     }
     assert det._rank_key(clean_cand) < det._rank_key(overcooked_tell_cand)
 
+
+
+# ---------------------------------------------------------------------------
+# v0.5.0 unit & regression tests (zero-model)
+# ---------------------------------------------------------------------------
+
+
+def test_split_sentences_quote_citation_and_paragraph_scoped_reset():
+    # Quote ending with ! or ? followed by closing quote + parenthetical citation must NOT create a 2-word fragment
+    text = (
+        "The speaker shouted, “Stop running that calibration test right now!” (p. 88). "
+        "Another observer asked, “Why?” (Smith, 2020, p. 14). "
+        "“First claim! Second question?” she remarked. Final declarative sentence."
+    )
+    sents = det.split_sentences(text)
+    assert len(sents) == 4
+    assert sents[0].text.endswith("(p. 88).")
+    assert sents[1].text.endswith("(Smith, 2020, p. 14).")
+    assert sents[2].text == "“First claim! Second question?” she remarked."
+    assert sents[3].text == "Final declarative sentence."
+    for s in sents:
+        assert text[s.start_char : s.end_char] == s.text
+
+    # Unmatched quote in paragraph 1 must reset at paragraph boundary and never collapse paragraph 2
+    multi = (
+        "The witness wrote, “Unclosed quote inside paragraph one! Still one chunk.\n\n"
+        "Paragraph two opens cleanly. A second sentence follows here."
+    )
+    multi_sents = det.split_sentences(multi)
+    assert any(s.text == "Paragraph two opens cleanly." for s in multi_sents)
+    assert any(s.text == "A second sentence follows here." for s in multi_sents)
+    for s in multi_sents:
+        assert multi[s.start_char : s.end_char] == s.text
+
+
+def test_compute_ai_revised_metrics_zero_token_guard_and_citation_stripper():
+    # Zero-token guard: 100% quoted + cited text yields safe zero/neutral metrics
+    quote_only = "“Only quoted material appears inside this entire block.” (Smith, 2020, p. 12)."
+    res_zero = det.compute_ai_revised_metrics(quote_only)
+    assert res_zero["ai_revised_risk"] == 0.0
+    assert all(v == 0.0 for v in res_zero["stylometrics"].values())
+
+    # Narrow citation stripper keeps substantive parentheticals while removing citations
+    mixed = "This distinction holds (in the narrow operational sense) across trials (Smith, 2020, §3a, note 9, cf. p. 14)."
+    stripped = det._strip_citations_and_quotes(mixed)
+    assert "narrow operational sense" in stripped
+    assert "2020" not in stripped and "§3a" not in stripped
+
+    # Compressed AI-revised synthetic prose with jagged rare tokens should score high ai_revised_risk (>= 62.0)
+    compressed_ai = (
+        "Counting every behavioral indicator overlooks internal calibration, whereas structural decomposition "
+        "yields veridicality-blind benchmarks, conflict-free pipelines, and domain-ready baselines. "
+        "Adding secondary encoders stabilizes representation geometry, rather than preserving brittle heuristics. "
+        "Rigorous optimization guarantees robustness, speed, and interpretability across heterogeneous benchmarks."
+    )
+    res_ai = det.compute_ai_revised_metrics(
+        compressed_ai,
+        span_metrics={"rank1000plus_pct": 3.8, "ppl": 34.0},
+    )
+    assert res_ai["ai_revised_risk"] >= 62.0
+    assert res_ai["stylometrics"]["hyphen_per_sent"] > 0.5
+    assert res_ai["stylometrics"]["bin_contrast_per_sent"] > 0.0
+    assert res_ai["stylometrics"]["triad_per_sent"] > 0.0
+
+    # Natural plain student-style prose should score low ai_revised_risk (< 35.0)
+    natural_human = (
+        "I think this model still misses a basic point about how people read noisy charts. "
+        "When you look at a short summary, you can usually tell whether the numbers match what the table says, "
+        "even if the wording is a bit rough. That does not mean the method is useless, though it does mean "
+        "we should check the raw counts before we trust the label."
+    )
+    res_human = det.compute_ai_revised_metrics(
+        natural_human,
+        span_metrics={"rank1000plus_pct": 0.9, "ppl": 18.5},
+    )
+    assert res_human["ai_revised_risk"] < 35.0
+    assert res_human["stylometrics"]["func_ratio"] > 0.38
+    assert res_human["stylometrics"]["pron_opener_rate"] >= 0.25
+
+    # Clamped --sample prior shifting respects anti-abuse bounds
+    extreme_low_sample = {"func_ratio": 0.15, "aux_ratio": 0.01, "mean_word_len": 7.5, "consec_long_ratio": 0.40, "pron_opener_rate": 0.0}
+    priors_low = det.resolve_ai_revised_priors(sample_style=extreme_low_sample)
+    assert priors_low["f_ref"] == 0.34
+    assert priors_low["a_ref"] == 0.04
+    assert priors_low["w_ref"] == 5.6
+    assert priors_low["c_ref"] == 0.18
+    assert priors_low["p_ref"] == 0.10
+
+
+def test_detect_lexical_tells_v05_new_tags_and_negative():
+    ai_para = (
+        "Counting every sparse anomaly misses structural drift, rather than isolating signal variance. "
+        "Modular pipelines deliver clarity, throughput, and reproducibility across diverse evaluation suites. "
+        "Abstract statistical representations systematically prioritize compact syntactic compression over ordinary prose."
+    )
+    tells = det.detect_lexical_tells(ai_para)
+    assert "turnitin_binary_contrast" in tells
+    assert "turnitin_rule_of_three" in tells
+    assert "turnitin_gerund_subject" in tells
+    assert "turnitin_func_deficit" in tells
+
+    plain_human = (
+        "We tested three simple baselines on the archive last week. "
+        "Each one gave us a slightly different error rate, so we kept the raw logs for comparison. "
+        "If a rule fails on plain examples, it probably needs a clearer threshold."
+    )
+    human_tells = [t for t in det.detect_lexical_tells(plain_human) if t.startswith("turnitin_")]
+    assert human_tells == []
+
+
+def test_classify_metrics_two_axis_and_backward_compat():
+    engine = object.__new__(det.MLXDetectorEngine)
+    thresholds = dict(det.DEFAULT_THRESHOLDS)
+
+    # Goodharted prose: high PPL & Binoculars, yet high ai_revised_risk >= 62.0 -> REJECT_AI
+    v, reasons, risk = engine.classify_metrics(
+        {
+            "token_count": 140,
+            "word_count": 100,
+            "ppl": 36.0,
+            "binoculars_score": 1.09,
+            "top10_pct": 65.0,
+            "rank1000plus_pct": 3.5,
+            "sentence_count": 4,
+            "sentence_ppl_std": 11.0,
+            "ai_revised_risk": 68.5,
+        },
+        thresholds,
+    )
+    assert v == "REJECT_AI"
+    assert risk == 68.5
+    assert any("ai_revised_risk=" in r for r in reasons)
+
+
+def test_span_metrics_curvature_guards():
+    import numpy as np
+
+    engine = object.__new__(det.MLXDetectorEngine)
+    engine.single_model = False
+
+    text = "alpha beta gamma delta epsilon"
+    token_ids = [1, 2, 3, 4, 5]
+    offsets = [(0, 5), (6, 10), (11, 16), (17, 22), (23, 30)]
+
+    # 4 scored tokens, exact analytical curvature check
+    arrays_ok = {
+        "nll_perf": np.array([1.0, 1.0, 1.0, 1.0], dtype=np.float32),
+        "nll_obs": np.array([1.2, 1.2, 1.2, 1.2], dtype=np.float32),
+        "xppl": np.array([2.0, 2.0, 2.0, 2.0], dtype=np.float32),
+        "var_obs": np.array([1.0, 1.0, 1.0, 1.0], dtype=np.float32),
+        "mu_perf": np.array([-1.5, -1.5, -1.5, -1.5], dtype=np.float32),
+        "var_perf": np.array([0.25, 0.25, 0.25, 0.25], dtype=np.float32),
+        "ranks": np.array([0, 1, 2, 3], dtype=np.int32),
+    }
+    m_ok = engine._compute_span_metrics(text, token_ids, offsets, arrays_ok, 0, len(text))
+    # diff_o = sum(2.0 - 1.0) = 4.0, sqrt(sum(1.0)) = 2.0 => z = 2.0
+    assert m_ok["fast_detect_z"] == 2.0
+    # diff_p = sum(-1.0 - (-1.5)) = 2.0, sqrt(sum(0.25)) = 1.0 => z = 2.0
+    assert m_ok["self_curvature_z"] == 2.0
+
+    # Zero-variance guard (var <= 1e-9 => None)
+    arrays_zero_var = dict(arrays_ok)
+    arrays_zero_var["var_obs"] = np.zeros(4, dtype=np.float32)
+    arrays_zero_var["var_perf"] = np.zeros(4, dtype=np.float32)
+    m_zv = engine._compute_span_metrics(text, token_ids, offsets, arrays_zero_var, 0, len(text))
+    assert m_zv["fast_detect_z"] is None
+    assert m_zv["self_curvature_z"] is None
+
+    # token_count < 4 guard => None
+    m_short = engine._compute_span_metrics(text, token_ids, offsets, arrays_ok, 6, 22)
+    assert m_short["token_count"] == 3
+    assert m_short["fast_detect_z"] is None
+    assert m_short["self_curvature_z"] is None
+
+    # single_model mode => fast_detect_z is None while self_curvature_z remains valid
+    engine.single_model = True
+    m_single = engine._compute_span_metrics(text, token_ids, offsets, arrays_ok, 0, len(text))
+    assert m_single["fast_detect_z"] is None
+    assert m_single["self_curvature_z"] == 2.0
+
+
+def test_load_calibration_file_and_sample_precedence(tmp_path: Path):
+    cal_file = tmp_path / "cal.json"
+    cal_file.write_text(
+        json.dumps(
+            {
+                "thresholds": {"max_ai_revised_risk": 58.0, "sweet_spot_ppl_max": 26.0},
+                "priors": {"f_ref": 0.42, "hyph_ref": 0.08},
+            }
+        ),
+        encoding="utf-8",
+    )
+    t_over, p_over = det.load_calibration_file(str(cal_file))
+    assert t_over["max_ai_revised_risk"] == 58.0
+    assert p_over["f_ref"] == 0.42
+    assert p_over["hyph_ref"] == 0.08
+    # Precedence: calibration-file -> bounded sample shift
+    resolved = det.resolve_ai_revised_priors(priors=p_over, sample_style={"func_ratio": 0.39})
+    assert resolved["f_ref"] == 0.39
+    assert resolved["hyph_ref"] == 0.08
+
+
+def test_sample_fpr_sanity_guard_rank_key_and_cooled():
+    assert det._effective_cross_check_agreement("mlx_only_pass", True) == "both_pass_trusted"
+    assert det._effective_cross_check_agreement("mlx_only_pass", False) == "mlx_only_pass"
+    assert det._effective_cross_check_agreement("both_pass", True) == "both_pass"
+
+    # When sample_fpr_warning=True, classifier regression must NOT veto MLX cooling
+    assert (
+        det._compute_candidate_cooled(
+            orig_verdict="REJECT_AI",
+            cand_verdict="PASS",
+            d_risk=-30.0,
+            d_ppl=6.0,
+            d_top10=-5.0,
+            d_bino=0.10,
+            orig_cls_verdict="PASS",
+            cand_cls_verdict="REJECT_AI",
+            d_cls_prob=0.50,
+            sample_fpr_warning=True,
+        )
+        is True
+    )
+
+    # When sample_fpr_warning=True, mlx_only_pass with better MLX/style outranks worse both_pass
+    cand_mlx_aligned = {
+        "path": "aligned.txt",
+        "overall_verdict": "PASS",
+        "cooled": True,
+        "classifier_ai_prob": 0.95,
+        "classifier_verdict": "REJECT_AI",
+        "agreement": "mlx_only_pass",
+        "document": {"ai_risk_score": 10.0, "ai_revised_risk": 12.0, "ppl": 20.0, "binoculars_score": 1.02},
+    }
+    cand_cls_pass_worse = {
+        "path": "worse.txt",
+        "overall_verdict": "PASS",
+        "cooled": True,
+        "classifier_ai_prob": 0.10,
+        "classifier_verdict": "PASS",
+        "agreement": "both_pass",
+        "document": {"ai_risk_score": 18.0, "ai_revised_risk": 22.0, "ppl": 34.0, "binoculars_score": 0.98},
+    }
+    ranked_guarded = sorted(
+        [cand_cls_pass_worse, cand_mlx_aligned],
+        key=lambda e: det._rank_key(e, sample_fpr_warning=True),
+    )
+    assert [c["path"] for c in ranked_guarded] == ["aligned.txt", "worse.txt"]
+
+
+def test_stylometric_distance_expanded_fields():
+    target_doc = {
+        "ppl": 18.0,
+        "top10_pct": 74.0,
+        "stylometrics": {
+            "func_ratio": 0.41,
+            "aux_ratio": 0.06,
+            "mean_word_len": 5.1,
+            "consec_long_ratio": 0.13,
+            "hyphen_per_sent": 0.05,
+            "pron_opener_rate": 0.20,
+            "sent_len_cv": 0.42,
+        },
+    }
+    sample_base = {
+        "ppl": 17.0,
+        "top10_pct": 75.0,
+        "sentence_len_mean": 21.0,
+        "sentence_len_std": 8.0,
+        "ttr": 0.55,
+        "stylometrics": {
+            "func_ratio": 0.43,
+            "aux_ratio": 0.07,
+            "mean_word_len": 5.0,
+            "consec_long_ratio": 0.12,
+            "hyphen_per_sent": 0.02,
+            "pron_opener_rate": 0.22,
+            "sent_len_cv": 0.45,
+        },
+    }
+    dist = det.compute_stylometric_distance(
+        target_doc,
+        {"sentence_len_mean": 20.0, "sentence_len_std": 7.5, "ttr": 0.56},
+        sample_base,
+    )
+    assert dist["func_ratio"]["delta"] == -0.02
+    assert dist["aux_ratio"]["delta"] == -0.01
+    assert dist["sent_len_cv"]["delta"] == -0.03
+    assert "func " in dist["summary"]
+
+
+# ---------------------------------------------------------------------------
+# v0.5.0 live MLX, Desklib, multi-model ensemble & FPR guard tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.mlx
+def test_live_score_v05_curvature_stylometrics_and_calibration_file(tmp_path: Path):
+    doc_path = tmp_path / "doc.md"
+    doc_path.write_text(
+        "Empirical studies in cognitive science often rely on behavioral proxies when direct measurement is impractical. "
+        "Because these proxies vary across tasks, researchers compare multiple conditions before drawing broad conclusions. "
+        "If a single indicator diverges from the rest, we usually treat that mismatch as a clue about task framing.\n\n"
+        "In a second set of trials, observers rated short visual patterns under mild time pressure. "
+        "They made more errors on crowded displays, yet their confidence remained surprisingly steady across blocks. "
+        "That gap suggests response bias can shift independently of underlying perceptual sensitivity.",
+        encoding="utf-8",
+    )
+    sample_path = tmp_path / "sample.md"
+    sample_path.write_text(
+        "I noticed early on that small changes in wording can change how people answer survey questions. "
+        "When a prompt sounds formal, respondents tend to pick safer middle options rather than extreme ratings. "
+        "We saw the same pattern in two pilot groups last spring, even after shuffling the item order.",
+        encoding="utf-8",
+    )
+    cal_path = tmp_path / "cal.json"
+    cal_path.write_text(json.dumps({"thresholds": {"max_ai_revised_risk": 62.0}}), encoding="utf-8")
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(DETECTOR_PATH),
+            "score",
+            "--file",
+            str(doc_path),
+            "--sample",
+            str(sample_path),
+            "--calibration-file",
+            str(cal_path),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    data = json.loads(proc.stdout)
+    assert isinstance(data["document"]["fast_detect_z"], float)
+    assert isinstance(data["document"]["self_curvature_z"], float)
+    assert "ai_revised_risk" in data["document"]
+    assert "predictability_risk" in data["document"]
+    assert "func_ratio" in data["document"]["stylometrics"]
+    assert "func_ratio" in data["stylometric_distance"]
+    assert isinstance(data["flagged_windows"], list)
+    for p in data["paragraphs"]:
+        if p["is_prose"]:
+            assert "stylometrics" in p and "ai_revised_risk" in p
+            assert isinstance(p["fast_detect_z"], float)
+
+    # --single-model must emit fast_detect_z = None
+    proc_single = subprocess.run(
+        [
+            sys.executable,
+            str(DETECTOR_PATH),
+            "score",
+            "--file",
+            str(doc_path),
+            "--single-model",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    single_data = json.loads(proc_single.stdout)
+    assert single_data["document"]["fast_detect_z"] is None
+
+
+@pytest.mark.mlx
+def test_live_desklib_and_ensemble_cross_check_and_sample_fpr_guard(tmp_path: Path):
+    doc_path = tmp_path / "essay.md"
+    doc_path.write_text(
+        "We compared two simple forecasting rules on weekly traffic counts from six campus libraries. "
+        "The moving average worked well during normal term weeks, while a seasonal baseline tracked exam periods better. "
+        "Neither rule needed heavy tuning once we cleaned out holiday closures from the historical log.",
+        encoding="utf-8",
+    )
+    cand_path = tmp_path / "cand.txt"
+    cand_path.write_text(
+        "We tested two simple forecasting rules on weekly library visitor counts across six buildings. "
+        "A short moving average tracked regular term weeks well, though a seasonal rule handled exam spikes better. "
+        "Once we removed holiday closures from the log, both rules stayed accurate without extra tuning.",
+        encoding="utf-8",
+    )
+    sample_path = tmp_path / "sample.md"
+    sample_path.write_text(
+        "I ran the same script on last semester's log files and found three missing weeks in October. "
+        "After we patched those gaps, the weekly curve looked smooth enough to compare across buildings.",
+        encoding="utf-8",
+    )
+
+    ensemble_models = "fakespot-ai/roberta-base-ai-text-detection-v1,desklib/ai-text-detector-v1.01"
+    # Threshold 0.01 forces sample_fpr_warning=True deterministically to verify the guard path end-to-end
+    proc_score = subprocess.run(
+        [
+            sys.executable,
+            str(DETECTOR_PATH),
+            "score",
+            "--file",
+            str(doc_path),
+            "--sample",
+            str(sample_path),
+            "--cross-check",
+            "--classifier-model",
+            ensemble_models,
+            "--classifier-threshold",
+            "0.01",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    s_data = json.loads(proc_score.stdout)
+    cc = s_data["cross_check"]
+    assert cc["sample_fpr_warning"] is True
+    assert cc["cross_check_trusted"] is False
+    assert set(cc["per_model_document"].keys()) == set(ensemble_models.split(","))
+    assert set(cc["per_model_sample"].keys()) == set(ensemble_models.split(","))
+    if s_data["overall_verdict"] == "PASS":
+        assert cc["effective_agreement"] == "both_pass_trusted"
+
+    proc_cmp = subprocess.run(
+        [
+            sys.executable,
+            str(DETECTOR_PATH),
+            "compare",
+            "--orig",
+            str(doc_path),
+            "--candidates",
+            str(cand_path),
+            "--sample",
+            str(sample_path),
+            "--cross-check",
+            "--classifier-model",
+            ensemble_models,
+            "--classifier-threshold",
+            "0.01",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    c_data = json.loads(proc_cmp.stdout)
+    assert set(c_data["cross_check_meta"].keys()) == {
+        "classifier_model",
+        "device",
+        "threshold",
+        "load_seconds",
+        "scoring_seconds",
+    }
+    sanity = c_data["cross_check_sample_sanity"]
+    assert sanity is not None
+    assert sanity["sample_fpr_warning"] is True
+    assert sanity["cross_check_trusted"] is False
+    assert set(sanity["per_model_sample"].keys()) == set(ensemble_models.split(","))
+    assert "effective_agreement" in c_data["original"]
+    assert "effective_agreement" in c_data["ranking"][0]
