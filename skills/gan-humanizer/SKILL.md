@@ -11,7 +11,7 @@ description: >-
   gan_humanizer_runs directory.
 ---
 
-# GAN Humanizer (v0.6.0) — Detection-First Iterative De-AI Loop
+# GAN Humanizer (v0.7.0) — Heterogeneous Generator + Detection-First De-AI Loop
 
 Humanize text through an evidence-based adversarial loop: **local predictability + stylometric detection** (Hard Gate) + **targeted Best-of-3 rewriting** (Generator) + **isolated semantic fidelity verification** (`D_fidelity`) + **versioned RSI rollback**.
 
@@ -19,11 +19,19 @@ Never stop after a single pass. Never report "started" or "running" as completio
 
 ---
 
-## Rewriter Model Policy — Gemini 4 Only
+## Generator & Fidelity Architecture — Heterogeneous Local 12B Generator + Frontier `D_fidelity` (v0.7.0)
 
-**All prose rewriting and generation steps** — Step 2 Best-of-3 variants, Step 3c targeted local repairs, Step 4.5 post-`all_pass` lexical/syntax polish, and Step 4.6 cross-paragraph restructuring — **MUST run on Gemini 4**:
-- Keep the inherited Gemini 4 model for every rewriting pass.
-- When spawning Swarm workers or subagents for rewriting, **do NOT downgrade rewriters to lighter or non-Gemini models** (keep the inherited Gemini 4 model or pin Gemini 4 explicitly), because Gemini 4 produces the most natural human prose without thesaurus salad.
+**Empirical lesson from real Turnitin evaluation:** When a frontier LLM (e.g., Gemini 4 / GPT / Claude) rewrites its own draft via prompting alone, its next-token sampling stays on the same RLHF probability manifold and hits a stubborn `AI-revised` floor (~55%–58% on Turnitin even after removing every surface tell and passing local MLX / Pangram). Switching generation to an **independent locally fine-tuned non-frontier weight** breaks out of that manifold in a single pass (`55% -> <20% / *` with zero highlighted spans on Turnitin).
+
+**Two-Model Role Split (Default whenever `llama-server` + local GGUF are installed):**
+1. **Primary Generator (`scripts/local_rewriter.py` + `llama.cpp` + `jialinyyzz/humanizer` 12B GGUF)**:
+   - Run `"$DETECTOR_PY" "$HOME/.agents/skills/gan-humanizer/scripts/local_rewriter.py"` with `--auto-server` (or an active `llama-server` on `127.0.0.1:18080`) and `--paragraphs <hot_ids>` (or `--variants 3 --variants-dir candidates/` for Best-of-3).
+   - Uses the model's exact non-chat `/completion` prompt (`prompt_format.json`) and official sampling (`temperature=1.0, top_p=0.95, top_k=0, min_p=0, repeat_penalty=1.0`, EOS stop only), with automatic CJK language-drift retry, while keeping headings and `## References` byte-identical.
+2. **Frontier Model (`Gemini 4`) Strictly as `D_fidelity` + Surgical Invariant Surgeon**:
+   - After `local_rewriter.py` generates heterogeneous prose, the frontier agent audits 100% of `warrants.md` (verbatim quotes, citations/locators, numbers, logical accuracy, and grammar).
+   - **ANTI-RE-AI RULE (CRITICAL):** During `D_fidelity` repair, fix ONLY slipped quotes, missing citations, factual/logic errors, or broken grammar via minimal 1–5 word surgical edits. **NEVER polish or rephrase the local 12B model's natural/uneven prose back into smooth frontier-LLM cadence** — doing so puts the draft right back onto the frontier RLHF manifold.
+3. **Fallback (when `llama-server` / local GGUF is unavailable)**:
+   - Fall back to Gemini 4 for Step 2 / Step 3c / Step 4.5 / Step 4.6 (do NOT downgrade to lighter chat models), and recommend installing `brew install llama.cpp` + `jialinyyzz/humanizer` (`humanizer-12b-Q4_K_M.gguf` for 16 GB Macs, `Q8_0` for 32 GB+).
 
 ---
 

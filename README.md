@@ -141,6 +141,24 @@ DETECTOR_SCRIPT="$HOME/.agents/skills/gan-humanizer/scripts/ai_detector.py"
 
 ---
 
+## What's New in v0.7.0 (Heterogeneous Local 12B Generator + Frontier `D_fidelity` Split)
+
+Real-world Turnitin evaluation across multiple same-model rewriting rounds exposed a fundamental ceiling: when a frontier LLM rewrites its own prose via prompting alone, even removing every surface tell and passing local/Pangram checks can plateau around `55%–58%` (`AI-revised`) because the tokens remain on the same RLHF manifold. `v0.7.0` breaks that ceiling by decoupling **generation** from **fidelity verification**:
+
+1. **New Local Heterogeneous Generator CLI (`scripts/local_rewriter.py`)**: Wraps `llama.cpp`'s `llama-server` (Apple Silicon Metal GPU) + **`jialinyyzz/humanizer`** (`humanizer-12b-Q4_K_M.gguf` default for 16 GB Macs, `Q8_0` for 32 GB+) using its exact non-chat `/completion` prompt (`prompt_format.json`) and official sampling (`temperature=1.0`, `top_p=0.95`, `top_k=0`, `min_p=0`, `repeat_penalty=1.0`), with automatic CJK language-drift retry, `--paragraphs` hot-zone targeting, `--variants 3` Best-of-3 sampling, and automatic preservation of `#` headings and `## References`.
+2. **Strict Role Split in `SKILL.md`**: Routes prose generation through the independent local 12B weight and restricts the frontier LLM strictly to **`D_fidelity` verification + minimal surgical quote/citation/grammar restoration** (explicitly forbidding re-polishing local-rewriter prose back into smooth frontier-LLM cadence).
+3. **Offline Unit Test Suite (`tests/test_local_rewriter.py`)**: Verifies prompt assembly, `## References` exclusion, targeted `--paragraphs` rewriting, language-drift retry, and `--dry-run` CLI behavior with zero live model or API calls.
+
+```bash
+# Rewrite only flagged paragraphs (e.g., P2, P4, P8) with local 12B humanizer via llama.cpp
+"$HOME/.agents/skills/gan-humanizer/.venv/bin/python" \
+  "$HOME/.agents/skills/gan-humanizer/scripts/local_rewriter.py" \
+  --input essay.md --output essay_rewritten.md \
+  --paragraphs 2,4,8 --auto-server --json
+```
+
+---
+
 ## What's New in v0.6.0 (Offline Pangram Mining + Cost-Aware Probing)
 
 Offline analysis of two saved Pangram v4.1 iterative datasets (`N = 483` scored paragraphs + `25` isolated section probes vs. stitched full documents; `0` live API calls) revealed why `v0.5.0`'s `62.0` cutoff missed `90.3%` of Pangram-flagged paragraphs — almost all sitting in a `38–61` "amber zone" — and why isolated section probes at `0%` AI still triggered cross-boundary sliding-window flags when stitched into a full essay. `v0.6.0` closes both gaps:
